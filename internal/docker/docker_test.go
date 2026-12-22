@@ -638,6 +638,57 @@ func TestListCanceledContext(t *testing.T) {
 	}
 }
 
+func TestListDeadlineExceededPreservesHealthySubsystem(t *testing.T) {
+	containerLine := `{"ID":"123456","Names":"web","Image":"nginx:alpine","State":"running","Status":"Up 5 minutes","Ports":"8080->80/tcp"}`
+
+	mock := execx.NewMockRunner()
+	mock.StubPath("docker", "/usr/local/bin/docker", nil)
+	mock.Stub("docker", []string{"context", "show"}, execx.Result{Stdout: "orbstack\n"}, nil)
+	mock.Stub("docker", []string{"ps", "-a", "--no-trunc", "--format", "{{json .}}"}, execx.Result{Stdout: containerLine + "\n"}, nil)
+	mock.StubPath("brew", "/opt/homebrew/bin/brew", nil)
+	mock.Handle("brew", func(ctx context.Context, cmd execx.Command) (execx.Result, error) {
+		if !slices.Contains(cmd.Env, "HOMEBREW_NO_AUTO_UPDATE=1") || !slices.Contains(cmd.Env, "HOMEBREW_NO_ENV_HINTS=1") {
+			t.Errorf("brew command missing no-auto-update env: %v", cmd.Env)
+		}
+		<-ctx.Done()
+		return execx.Result{ExitCode: -1}, &execx.ExecError{
+			Name:     cmd.Name,
+			ExitCode: -1,
+			Err:      execx.ErrTimeout,
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	p := NewProviderWithOptions(mock, isolatedOptions(nil, "/Users/dev", nil, nil)...)
+	snap, err := p.List(ctx)
+	if err != nil {
+		t.Fatalf("List() returned error %v, want nil on DeadlineExceeded with healthy docker", err)
+	}
+	if snap.Status != model.StatusDegraded {
+		t.Errorf("Status = %q, want %q", snap.Status, model.StatusDegraded)
+	}
+	if snap.Runtime != RuntimeOrbStack {
+		t.Errorf("Runtime = %q, want %q", snap.Runtime, RuntimeOrbStack)
+	}
+	if snap.DockerStatus != model.StatusAvailable {
+		t.Errorf("DockerStatus = %q, want %q", snap.DockerStatus, model.StatusAvailable)
+	}
+	if len(snap.Containers) != 1 || snap.Containers[0].Name != "web" {
+		t.Errorf("Containers = %+v, want preserved web container", snap.Containers)
+	}
+	if snap.BrewStatus != model.StatusUnavailable {
+		t.Errorf("BrewStatus = %q, want %q", snap.BrewStatus, model.StatusUnavailable)
+	}
+	if snap.BrewMessage != "brew services timed out" {
+		t.Errorf("BrewMessage = %q, want %q", snap.BrewMessage, "brew services timed out")
+	}
+	if snap.BrewServices == nil || len(snap.BrewServices) != 0 {
+		t.Errorf("BrewServices = %#v, want empty non-nil slice", snap.BrewServices)
+	}
+}
+
 func TestContainerAction(t *testing.T) {
 	t.Run("dry-run previews without invoking runner", func(t *testing.T) {
 		mock := execx.NewMockRunner()
@@ -863,6 +914,9 @@ func TestBrewServiceAction(t *testing.T) {
 			calls := mock.Calls()
 			if len(calls) != 1 || calls[0].Name != "brew" || !slices.Equal(calls[0].Args, []string{"services", string(act), "redis"}) {
 				t.Fatalf("action %s unexpected calls: %+v", act, calls)
+			}
+			if !slices.Contains(calls[0].Env, "HOMEBREW_NO_AUTO_UPDATE=1") || !slices.Contains(calls[0].Env, "HOMEBREW_NO_ENV_HINTS=1") {
+				t.Fatalf("action %s missing brew env: %v", act, calls[0].Env)
 			}
 		}
 	})

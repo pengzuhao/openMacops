@@ -129,7 +129,7 @@ func (p *Provider) List(ctx context.Context) (model.DockerSnapshot, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return model.DockerSnapshot{
 			Status:       model.StatusUnavailable,
 			CollectedAt:  p.now(),
@@ -138,7 +138,7 @@ func (p *Provider) List(ctx context.Context) (model.DockerSnapshot, error) {
 			Containers:   []model.Container{},
 			BrewStatus:   model.StatusUnavailable,
 			BrewServices: []model.BrewService{},
-		}, err
+		}, ctx.Err()
 	}
 
 	var (
@@ -158,7 +158,7 @@ func (p *Provider) List(ctx context.Context) (model.DockerSnapshot, error) {
 	}()
 	wg.Wait()
 
-	if err := ctx.Err(); err != nil {
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return model.DockerSnapshot{
 			Status:       model.StatusUnavailable,
 			CollectedAt:  p.now(),
@@ -167,7 +167,7 @@ func (p *Provider) List(ctx context.Context) (model.DockerSnapshot, error) {
 			Containers:   []model.Container{},
 			BrewStatus:   model.StatusUnavailable,
 			BrewServices: []model.BrewService{},
-		}, err
+		}, ctx.Err()
 	}
 
 	overallStatus, overallMsg := combineAvailability(dockerRes.status, dockerRes.message, brewRes.status, brewRes.message)
@@ -241,6 +241,7 @@ func (p *Provider) inspectBrew(ctx context.Context) brewResult {
 	res, err := p.runner.Run(ctx, execx.Command{
 		Name: "brew",
 		Args: []string{"services", "info", "--all", "--json"},
+		Env:  brewCommandEnv(),
 	})
 	if err == nil {
 		services, parseErr := parseBrewServicesJSON(res.Stdout)
@@ -253,10 +254,10 @@ func (p *Provider) inspectBrew(ctx context.Context) brewResult {
 	} else if errors.Is(err, execx.ErrCommandNotFound) {
 		out.message = "homebrew not installed"
 		return out
-	} else if errors.Is(err, execx.ErrCanceled) {
+	} else if errors.Is(err, execx.ErrCanceled) || errors.Is(err, context.Canceled) {
 		out.message = "brew services canceled"
 		return out
-	} else if errors.Is(err, execx.ErrTimeout) {
+	} else if errors.Is(err, execx.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
 		out.message = "brew services timed out"
 		return out
 	}
@@ -265,6 +266,7 @@ func (p *Provider) inspectBrew(ctx context.Context) brewResult {
 	listRes, listErr := p.runner.Run(ctx, execx.Command{
 		Name: "brew",
 		Args: []string{"services", "list"},
+		Env:  brewCommandEnv(),
 	})
 	if listErr != nil {
 		out.message = classifyBrewUnavailableMessage(listErr, listRes.Stderr)
@@ -385,6 +387,7 @@ func (p *Provider) BrewServiceAction(ctx context.Context, name string, action mo
 	res, err := p.runner.Run(ctx, execx.Command{
 		Name: "brew",
 		Args: []string{"services", string(action), name},
+		Env:  brewCommandEnv(),
 	})
 	if err != nil {
 		classified := classifyBrewActionError(err, res.Stderr, name)
@@ -452,11 +455,18 @@ func joinNonEmpty(sep string, parts ...string) string {
 	return strings.Join(nonEmpty, sep)
 }
 
+func brewCommandEnv() []string {
+	return []string{
+		"HOMEBREW_NO_AUTO_UPDATE=1",
+		"HOMEBREW_NO_ENV_HINTS=1",
+	}
+}
+
 func classifyDockerUnavailableMessage(err error, stderr string) string {
 	if errors.Is(err, execx.ErrCommandNotFound) {
 		return "docker CLI not installed"
 	}
-	if errors.Is(err, execx.ErrTimeout) {
+	if errors.Is(err, execx.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
 		return "docker daemon timed out"
 	}
 	lower := strings.ToLower(stderr)
@@ -473,7 +483,7 @@ func classifyBrewUnavailableMessage(err error, stderr string) string {
 	if errors.Is(err, execx.ErrCommandNotFound) {
 		return "homebrew not installed"
 	}
-	if errors.Is(err, execx.ErrTimeout) {
+	if errors.Is(err, execx.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
 		return "brew services timed out"
 	}
 	if line := firstNonEmptyLine(stderr); line != "" {
@@ -492,7 +502,7 @@ func classifyDockerActionError(err error, stderr string, target string) error {
 		return fmt.Errorf("%w: container %q", model.ErrNotFound, target)
 	case strings.Contains(lower, "permission denied"):
 		return fmt.Errorf("%w: %s", model.ErrPermissionDenied, firstNonEmptyLine(stderr))
-	case errors.Is(err, execx.ErrTimeout) || isDockerDaemonDown(lower):
+	case errors.Is(err, execx.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) || isDockerDaemonDown(lower):
 		return fmt.Errorf("%w: docker daemon is not running", model.ErrNotAvailable)
 	default:
 		return err
