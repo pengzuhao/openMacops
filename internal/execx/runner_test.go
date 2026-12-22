@@ -61,6 +61,35 @@ func TestOSRunnerTimeoutEnforced(t *testing.T) {
 	}
 }
 
+func TestOSRunnerHonorsLongerCallerDeadlineAndEnforcesDefaultWithoutDeadline(t *testing.T) {
+	// DefaultTimeout is intentionally shorter than the command duration (200ms).
+	r := NewOSRunner(80 * time.Millisecond)
+
+	// 1. Caller context WITH a longer deadline (1s) must be honored when cmd.Timeout <= 0.
+	ctxLong, cancelLong := context.WithTimeout(context.Background(), 1*time.Second)
+	defer cancelLong()
+
+	res, err := r.Run(ctxLong, Command{
+		Name: "/bin/sleep",
+		Args: []string{"0.2"},
+	})
+	if err != nil {
+		t.Fatalf("expected longer caller deadline to succeed, got error: %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("exit code = %d, want 0", res.ExitCode)
+	}
+
+	// 2. Caller context WITHOUT a deadline must still enforce r.DefaultTimeout (80ms).
+	_, err = r.Run(context.Background(), Command{
+		Name: "/bin/sleep",
+		Args: []string{"1"},
+	})
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("expected ErrTimeout when ctx has no deadline, got %v", err)
+	}
+}
+
 func TestOSRunnerCanceledContext(t *testing.T) {
 	r := NewOSRunner(2 * time.Second)
 	ctx, cancel := context.WithCancel(context.Background())

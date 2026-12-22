@@ -122,20 +122,26 @@ func (r *OSRunner) Run(ctx context.Context, cmd Command) (Result, error) {
 		return Result{ExitCode: -1}, ErrEmptyCommand
 	}
 
-	timeout := cmd.Timeout
-	if timeout <= 0 {
-		timeout = r.DefaultTimeout
-	}
-	if timeout <= 0 {
-		timeout = DefaultTimeout
-	}
-
 	maxBytes := r.MaxOutputBytes
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxOutputBytes
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	var (
+		runCtx context.Context
+		cancel context.CancelFunc
+	)
+	if cmd.Timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, cmd.Timeout)
+	} else if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		runCtx, cancel = context.WithCancel(ctx)
+	} else {
+		timeout := r.DefaultTimeout
+		if timeout <= 0 {
+			timeout = DefaultTimeout
+		}
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+	}
 	defer cancel()
 
 	ec := exec.CommandContext(runCtx, cmd.Name, cmd.Args...)
