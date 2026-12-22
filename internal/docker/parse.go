@@ -294,3 +294,74 @@ func isDigits(s string) bool {
 func looksLikePath(s string) bool {
 	return strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~")
 }
+
+type launchctlEntry struct {
+	PID      int
+	ExitCode int
+	Label    string
+}
+
+// parseBrewPlistServiceName extracts the Homebrew service name from a plist filename
+// such as "homebrew.mxcl.redis.plist" or "homebrew.cask.syncthing.plist".
+func parseBrewPlistServiceName(filename string) (string, bool) {
+	base := strings.TrimSpace(filename)
+	if !strings.HasSuffix(base, ".plist") {
+		return "", false
+	}
+	label := strings.TrimSuffix(base, ".plist")
+	return parseBrewLabelServiceName(label)
+}
+
+func parseBrewLabelServiceName(label string) (string, bool) {
+	for _, prefix := range []string{"homebrew.mxcl.", "homebrew.cask.", "sh.brew."} {
+		if strings.HasPrefix(label, prefix) {
+			name := strings.TrimPrefix(label, prefix)
+			if name != "" {
+				return name, true
+			}
+		}
+	}
+	return "", false
+}
+
+// parseLaunchctlList parses `launchctl list` tabular output and returns only Homebrew service entries
+// keyed by Homebrew service name (e.g. "redis", "postgresql@16").
+func parseLaunchctlList(raw string) map[string]launchctlEntry {
+	out := make(map[string]launchctlEntry)
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) < 3 {
+			continue
+		}
+		if strings.EqualFold(fields[0], "PID") && strings.EqualFold(fields[2], "Label") {
+			continue
+		}
+		label := fields[2]
+		svcName, ok := parseBrewLabelServiceName(label)
+		if !ok {
+			continue
+		}
+		pid := 0
+		if fields[0] != "-" {
+			if parsed, err := strconv.Atoi(fields[0]); err == nil && parsed > 0 {
+				pid = parsed
+			}
+		}
+		exitCode := 0
+		if fields[1] != "-" {
+			if parsed, err := strconv.Atoi(fields[1]); err == nil {
+				exitCode = parsed
+			}
+		}
+		out[svcName] = launchctlEntry{
+			PID:      pid,
+			ExitCode: exitCode,
+			Label:    label,
+		}
+	}
+	return out
+}

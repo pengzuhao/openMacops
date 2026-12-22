@@ -66,14 +66,24 @@ func WithNowFunc(fn func() time.Time) Option {
 	}
 }
 
+// WithInterfacesFunc overrides active local network interface discovery (defaults to stdlib net.Interfaces).
+func WithInterfacesFunc(fn func() ([]model.NetworkInterface, error)) Option {
+	return func(p *Provider) {
+		if fn != nil {
+			p.listInterfaces = fn
+		}
+	}
+}
+
 // Provider inspects macOS network services, proxies, DNS, /etc/hosts, and runs diagnostics.
 type Provider struct {
-	runner      execx.Runner
-	hostsPath   string
-	envLookup   func(string) (string, bool)
-	getEUID     func() int
-	dialTimeout time.Duration
-	now         func() time.Time
+	runner         execx.Runner
+	hostsPath      string
+	envLookup      func(string) (string, bool)
+	getEUID        func() int
+	dialTimeout    time.Duration
+	now            func() time.Time
+	listInterfaces func() ([]model.NetworkInterface, error)
 }
 
 var _ model.NetProvider = (*Provider)(nil)
@@ -84,12 +94,13 @@ func NewProvider(runner execx.Runner, opts ...Option) *Provider {
 		runner = execx.NewOSRunner(execx.DefaultTimeout)
 	}
 	p := &Provider{
-		runner:      runner,
-		hostsPath:   defaultHostsPath,
-		envLookup:   os.LookupEnv,
-		getEUID:     os.Geteuid,
-		dialTimeout: defaultDialTimeout,
-		now:         time.Now,
+		runner:         runner,
+		hostsPath:      defaultHostsPath,
+		envLookup:      os.LookupEnv,
+		getEUID:        os.Geteuid,
+		dialTimeout:    defaultDialTimeout,
+		now:            time.Now,
+		listInterfaces: collectActiveInterfaces,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -169,6 +180,14 @@ func (p *Provider) Inspect(ctx context.Context) (model.NetSnapshot, error) {
 	}()
 
 	envProxies := collectEnvProxies(p.envLookup)
+	interfaces := []model.NetworkInterface{}
+	var ifaceErr error
+	if p.listInterfaces != nil {
+		interfaces, ifaceErr = p.listInterfaces()
+		if interfaces == nil {
+			interfaces = []model.NetworkInterface{}
+		}
+	}
 	wg.Wait()
 
 	if services == nil {
@@ -202,6 +221,9 @@ func (p *Provider) Inspect(ctx context.Context) (model.NetSnapshot, error) {
 		failures++
 		warnings = append(warnings, fmt.Sprintf("hosts file unavailable: %v", hostsErr))
 	}
+	if ifaceErr != nil {
+		warnings = append(warnings, fmt.Sprintf("network interfaces unavailable: %v", ifaceErr))
+	}
 
 	status := model.StatusAvailable
 	msg := ""
@@ -219,6 +241,7 @@ func (p *Provider) Inspect(ctx context.Context) (model.NetSnapshot, error) {
 		Message:      msg,
 		Warnings:     warnings,
 		CollectedAt:  p.now(),
+		Interfaces:   interfaces,
 		Services:     services,
 		SystemProxy:  sysProxy,
 		EnvProxies:   envProxies,
@@ -294,8 +317,8 @@ func (p *Provider) FlushDNS(ctx context.Context, dryRun bool) (model.ActionResul
 			Target:       "macos-dns-cache",
 			DryRun:       true,
 			Succeeded:    true,
-			Summary:      "dry-run: would run `dscacheutil -flushcache` and require `sudo killall -HUP mDNSResponder` for full flush",
-			CommandLine:  []string{"dscacheutil -flushcache", "sudo killall -HUP mDNSResponder"},
+			Summary:      "dry-run: would run `dscacheutil -flushcache && sudo killall -HUP mDNSResponder`",
+			CommandLine:  []string{"dscacheutil", "-flushcache", "&&", "sudo", "killall", "-HUP", "mDNSResponder"},
 			RequiresSudo: true,
 		}, nil
 	}

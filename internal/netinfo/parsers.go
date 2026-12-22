@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"net"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -324,4 +325,83 @@ func isDefaultMacOSHostMapping(ip, host string) bool {
 		return lowerHost == "broadcasthost"
 	}
 	return false
+}
+
+// collectActiveInterfaces inspects active non-loopback network interfaces via Go stdlib
+// net.Interfaces() without spawning any subprocesses. Interfaces with only link-local
+// addresses or no addresses are skipped to keep output focused on usable LAN/Wi-Fi/VPN links.
+func collectActiveInterfaces() ([]model.NetworkInterface, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return []model.NetworkInterface{}, err
+	}
+
+	out := make([]model.NetworkInterface, 0, len(ifaces))
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		var ipv4s, ipv6s []string
+		for _, a := range addrs {
+			ip := extractIP(a)
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+				continue
+			}
+			if ip4 := ip.To4(); ip4 != nil {
+				ipv4s = append(ipv4s, ip4.String())
+			} else {
+				ipv6s = append(ipv6s, ip.String())
+			}
+		}
+		if len(ipv4s) == 0 && len(ipv6s) == 0 {
+			continue
+		}
+		kind, isVPN := classifyInterfaceKind(iface.Name)
+		out = append(out, model.NetworkInterface{
+			Name:  iface.Name,
+			Kind:  kind,
+			IPv4:  ipv4s,
+			IPv6:  ipv6s,
+			IsVPN: isVPN,
+		})
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsVPN != out[j].IsVPN {
+			return !out[i].IsVPN
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out, nil
+}
+
+func extractIP(addr net.Addr) net.IP {
+	switch v := addr.(type) {
+	case *net.IPNet:
+		return v.IP
+	case *net.IPAddr:
+		return v.IP
+	default:
+		return nil
+	}
+}
+
+func classifyInterfaceKind(name string) (kind string, isVPN bool) {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case strings.HasPrefix(lower, "utun") || strings.HasPrefix(lower, "tun") ||
+		strings.HasPrefix(lower, "ppp") || strings.HasPrefix(lower, "ipsec") ||
+		strings.HasPrefix(lower, "wg") || strings.HasPrefix(lower, "tailscale"):
+		return "vpn", true
+	case strings.HasPrefix(lower, "en"):
+		return "en", false
+	case strings.HasPrefix(lower, "bridge"):
+		return "bridge", false
+	default:
+		return "other", false
+	}
 }

@@ -106,7 +106,12 @@ var (
 	styleHelpBox = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(colorAccent).
-			Padding(1, 2)
+			Padding(0, 1)
+
+	styleDetailBox = lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(colorSubtle).
+			Padding(0, 1)
 )
 
 func statusPill(a model.Availability) string {
@@ -147,6 +152,34 @@ func truncateCell(s string, width int) string {
 		return s + strings.Repeat(" ", width-len(runes))
 	}
 	return s
+}
+
+// truncatePlain trims s to at most width display columns without adding trailing spaces.
+func truncatePlain(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	if lipgloss.Width(s) <= width {
+		return s
+	}
+	if width <= 1 {
+		return "…"
+	}
+	var b strings.Builder
+	curW := 0
+	limit := width - 1
+	for _, r := range s {
+		rw := lipgloss.Width(string(r))
+		if curW+rw > limit {
+			break
+		}
+		b.WriteRune(r)
+		curW += rw
+	}
+	b.WriteRune('…')
+	return b.String()
 }
 
 func clampInt(v, minV, maxV int) int {

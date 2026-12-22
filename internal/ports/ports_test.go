@@ -177,17 +177,20 @@ func TestList_EmptyListenersExitCode1(t *testing.T) {
 		t.Errorf("expected JSON to contain `\"entries\":[]`, got %s", string(data))
 	}
 
-	// Non-root user -> StatusDegraded with non-root warning.
+	// Non-root user -> calm StatusAvailable with informational note (no false WARN).
 	pUser := newTestProvider(mock, 502, 9999, "/Users/alice")
 	snap2, err := pUser.List(context.Background())
 	if err != nil {
 		t.Fatalf("expected nil error for non-root empty listeners, got %v", err)
 	}
-	if snap2.Status != model.StatusDegraded {
-		t.Errorf("expected StatusDegraded for non-root, got %q", snap2.Status)
+	if snap2.Status != model.StatusAvailable {
+		t.Errorf("expected StatusAvailable for non-root, got %q", snap2.Status)
 	}
-	if !slices.Contains(snap2.Warnings, nonRootWarning) {
-		t.Errorf("expected warning %q, got %v", nonRootWarning, snap2.Warnings)
+	if snap2.Message != nonRootMessage {
+		t.Errorf("expected informational message %q, got %q", nonRootMessage, snap2.Message)
+	}
+	if len(snap2.Warnings) != 0 {
+		t.Errorf("expected 0 warnings for calm non-root mode, got %v", snap2.Warnings)
 	}
 }
 
@@ -269,8 +272,11 @@ func TestList_FullEnrichmentAndHeuristics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List failed: %v", err)
 	}
-	if snap.Status != model.StatusDegraded {
-		t.Errorf("expected StatusDegraded for non-root, got %q", snap.Status)
+	if snap.Status != model.StatusAvailable {
+		t.Errorf("expected calm StatusAvailable for non-root, got %q", snap.Status)
+	}
+	if snap.Message != nonRootMessage {
+		t.Errorf("expected message %q, got %q", nonRootMessage, snap.Message)
 	}
 	if len(snap.Entries) != 3 {
 		t.Fatalf("expected 3 entries, got %d", len(snap.Entries))
@@ -461,7 +467,9 @@ func TestClassifyService(t *testing.T) {
 		{name: "redis process", proc: "redis-server", port: 6379, want: "redis"},
 		{name: "redis port fallback", proc: "custom-proxy", port: 6379, want: "redis"},
 		{name: "node process", proc: "node", cmdLine: "node server.js", port: 3000, want: "node"},
-		{name: "node next-server cmdline", proc: "MainThread", cmdLine: "/usr/bin/env next-server", port: 3000, want: "node"},
+		{name: "nextjs next-server cmdline", proc: "MainThread", cmdLine: "/usr/bin/env next-server", port: 3000, want: "nextjs"},
+		{name: "nextjs next dev", proc: "node", cmdLine: "node /app/node_modules/.bin/next dev -p 3000", port: 3000, want: "nextjs"},
+		{name: "vite dev server", proc: "node", cmdLine: "node /app/node_modules/vite/bin/vite.js --port 5173", port: 5173, want: "vite"},
 		{name: "go process", proc: "go", cmdLine: "go run .", port: 8080, want: "go"},
 		{name: "go run temp binary", proc: "server", cmdLine: "/var/folders/ab/cd/T/go-build12345/b001/exe/server", port: 8080, want: "go"},
 		{name: "python uppercase macOS", proc: "Python", cmdLine: "/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python -m http.server", port: 8000, want: "python"},
@@ -476,6 +484,18 @@ func TestClassifyService(t *testing.T) {
 		{name: "caddy", proc: "caddy", cmdLine: "caddy run --config Caddyfile", port: 2019, want: "caddy"},
 		{name: "java jar", proc: "app", cmdLine: "/usr/bin/java -jar /opt/app/service.jar", port: 8080, want: "java"},
 		{name: "ruby puma", proc: "puma", cmdLine: "puma 6.4.0 (tcp://0.0.0.0:3000)", port: 3000, want: "ruby"},
+		{name: "ControlCenter AirPlay truncated", proc: "ControlCe", cmdLine: "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter", port: 7000, want: "airplay"},
+		{name: "Chrome DevTools", proc: "Google", cmdLine: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --remote-debugging-port=9222", port: 9222, want: "chrome-devtools"},
+		{name: "Clash Verge truncated", proc: "clash-ver", cmdLine: "/Applications/Clash Verge.app/Contents/MacOS/clash-verge", port: 7890, want: "clash"},
+		{name: "mihomo", proc: "mihomo", cmdLine: "/opt/homebrew/bin/mihomo", port: 7890, want: "clash"},
+		{name: "Raycast", proc: "Raycast", cmdLine: "/Applications/Raycast.app/Contents/MacOS/Raycast", port: 7265, want: "raycast"},
+		{name: "Antigravity IDE Electron", proc: "Electron", cmdLine: "/Applications/Antigravity IDE.app/Contents/MacOS/Electron", port: 55718, want: "antigravity"},
+		{name: "agy CLI hub", proc: "agy", cmdLine: "/Users/dev/.gemini/bin/agy --hub --hub-port=52392", port: 52392, want: "antigravity"},
+		{name: "Cursor IDE", proc: "Cursor", cmdLine: "/Applications/Cursor.app/Contents/MacOS/Cursor", port: 5001, want: "cursor"},
+		{name: "WeChat", proc: "WeChat", cmdLine: "/Applications/WeChat.app/Contents/MacOS/WeChat", port: 14013, want: "wechat"},
+		{name: "Feishu Lark", proc: "Feishu", cmdLine: "/Applications/Lark.app/Contents/MacOS/Feishu", port: 50755, want: "feishu"},
+		{name: "generic Electron", proc: "Electron", cmdLine: "/Applications/MyCustomApp.app/Contents/MacOS/Electron", port: 9123, want: "electron"},
+		{name: "rapportd", proc: "rapportd", cmdLine: "/usr/libexec/rapportd", port: 52042, want: "rapport"},
 		{name: "no false positive on username gordon", proc: "mybinary", cmdLine: "/Users/gordon/bin/mybinary --port 9000", port: 9000, want: ""},
 	}
 
@@ -486,6 +506,30 @@ func TestClassifyService(t *testing.T) {
 				t.Errorf("classifyService(%q, %q, %d) = %q, want %q", tc.proc, tc.cmdLine, tc.port, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestExtractProjectFromCWD(t *testing.T) {
+	home := "/Users/alice"
+	cases := []struct {
+		cwd  string
+		want string
+	}{
+		{"/Users/alice/projects/my-demo", "my-demo"},
+		{"/Users/alice/Desktop/devops/macops", "macops"},
+		{"/", ""},
+		{"/Users/alice", ""},
+		{"/Users/alice/Library/Application Support/Foo", ""},
+		{"/Users/alice/.gemini/antigravity", ""},
+		{"/System/Library/CoreServices", ""},
+		{"/Applications/Raycast.app/Contents/MacOS", ""},
+		{"/opt/homebrew/var", ""},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := extractProjectFromCWD(tc.cwd, home); got != tc.want {
+			t.Errorf("extractProjectFromCWD(%q, %q) = %q, want %q", tc.cwd, home, got, tc.want)
+		}
 	}
 }
 

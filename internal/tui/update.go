@@ -86,11 +86,47 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case logsLoadedMsg:
+		if !m.showLogs || msg.target != m.logsTarget {
+			return m, nil
+		}
+		m.logsLoading = false
+		if msg.err != nil {
+			m.logsErr = msg.err.Error()
+			m.logsLines = nil
+			m.logsScroll = 0
+			return m, nil
+		}
+		m.logsErr = ""
+		trimmed := strings.TrimRight(msg.logs, "\n")
+		if trimmed == "" {
+			m.logsLines = nil
+			m.logsScroll = 0
+		} else {
+			m.logsLines = strings.Split(trimmed, "\n")
+			maxScroll := len(m.logsLines) - m.logsViewportHeight()
+			if maxScroll < 0 {
+				maxScroll = 0
+			}
+			m.logsScroll = maxScroll
+		}
+		return m, nil
+
 	case tea.KeyMsg:
 		return m.handleKey(msg)
 	}
 
 	return m, nil
+}
+
+func (m *Model) switchTab(tab Tab) {
+	if m.activeTab == tab {
+		return
+	}
+	m.activeTab = tab
+	m.notice = notice{}
+	m.showDetail = false
+	m.clampCursor(tab)
 }
 
 func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -107,8 +143,20 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		switch key {
 		case "?", "esc", "q":
 			m.showHelp = false
+			m.helpScroll = 0
+		case "j", "down":
+			m.helpScroll++
+		case "k", "up":
+			if m.helpScroll > 0 {
+				m.helpScroll--
+			}
 		}
 		return m, nil
+	}
+
+	// Container logs overlay consumes keys until dismissed.
+	if m.showLogs {
+		return m.handleLogsKey(key)
 	}
 
 	// Confirmation prompt consumes keys until confirmed or canceled.
@@ -128,36 +176,38 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "?":
 		m.showHelp = true
+		m.helpScroll = 0
 		return m, nil
 
 	case "1":
-		m.activeTab = TabOverview
+		m.switchTab(TabOverview)
 		return m, nil
 	case "2":
-		m.activeTab = TabPorts
-		m.clampCursor(TabPorts)
+		m.switchTab(TabPorts)
 		return m, nil
 	case "3":
-		m.activeTab = TabTunnels
-		m.clampCursor(TabTunnels)
+		m.switchTab(TabTunnels)
 		return m, nil
 	case "4":
-		m.activeTab = TabNetwork
-		m.clampCursor(TabNetwork)
+		m.switchTab(TabNetwork)
 		return m, nil
 	case "5":
-		m.activeTab = TabContainers
-		m.clampCursor(TabContainers)
+		m.switchTab(TabContainers)
 		return m, nil
 
-	case "tab", "l", "right":
-		m.activeTab = Tab((int(m.activeTab) + 1) % tabCount)
-		m.clampCursor(m.activeTab)
+	case "tab", "right":
+		m.switchTab(Tab((int(m.activeTab) + 1) % tabCount))
+		return m, nil
+
+	case "l":
+		if m.activeTab == TabContainers {
+			return m.openContainerLogs()
+		}
+		m.switchTab(Tab((int(m.activeTab) + 1) % tabCount))
 		return m, nil
 
 	case "shift+tab", "h", "left":
-		m.activeTab = Tab((int(m.activeTab) - 1 + tabCount) % tabCount)
-		m.clampCursor(m.activeTab)
+		m.switchTab(Tab((int(m.activeTab) - 1 + tabCount) % tabCount))
 		return m, nil
 
 	case "j", "down":
@@ -173,6 +223,23 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case "enter":
+		if m.activeTab != TabOverview && m.activeRowCount() > 0 {
+			m.showDetail = !m.showDetail
+		}
+		return m, nil
+
+	case "a":
+		switch m.activeTab {
+		case TabTunnels:
+			m.showAllHosts = !m.showAllHosts
+			m.clampCursor(TabTunnels)
+		case TabNetwork:
+			m.showAllDNS = !m.showAllDNS
+			m.clampCursor(TabNetwork)
+		}
+		return m, nil
+
 	case "/":
 		if m.activeTab != TabOverview {
 			m.filtering = true
@@ -180,6 +247,10 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "esc":
+		if m.showDetail {
+			m.showDetail = false
+			return m, nil
+		}
 		if m.filters[m.activeTab] != "" {
 			m.filters[m.activeTab] = ""
 			m.clampCursor(m.activeTab)
@@ -196,6 +267,72 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	return m, nil
+}
+
+func (m *Model) openContainerLogs() (tea.Model, tea.Cmd) {
+	rows := m.filteredContainers()
+	if len(rows) == 0 {
+		m.notice = notice{level: noticeWarn, text: "No container selected."}
+		return m, nil
+	}
+	row := rows[clampInt(m.cursors[TabContainers], 0, len(rows)-1)]
+	if row.isBrew {
+		m.notice = notice{
+			level: noticeInfo,
+			text:  fmt.Sprintf("Log preview is available for Docker containers (selected brew service %q).", row.brew.Name),
+		}
+		return m, nil
+	}
+	m.showLogs = true
+	m.logsTarget = row.container.Name
+	m.logsLoading = true
+	m.logsLines = nil
+	m.logsErr = ""
+	m.logsScroll = 0
+	return m, m.fetchContainerLogsCmd(row.container.Name, 100)
+}
+
+func (m *Model) handleLogsKey(key string) (tea.Model, tea.Cmd) {
+	maxScroll := len(m.logsLines) - m.logsViewportHeight()
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	switch key {
+	case "esc", "q", "l":
+		m.showLogs = false
+		m.logsLoading = false
+		return m, nil
+	case "r":
+		if m.logsTarget != "" {
+			m.logsLoading = true
+			m.logsErr = ""
+			return m, m.fetchContainerLogsCmd(m.logsTarget, 100)
+		}
+		return m, nil
+	case "j", "down":
+		if m.logsScroll < maxScroll {
+			m.logsScroll++
+		}
+		return m, nil
+	case "k", "up":
+		if m.logsScroll > 0 {
+			m.logsScroll--
+		}
+		return m, nil
+	case "pgdown", "ctrl+d":
+		m.logsScroll = clampInt(m.logsScroll+m.logsViewportHeight()/2+1, 0, maxScroll)
+		return m, nil
+	case "pgup", "ctrl+u":
+		m.logsScroll = clampInt(m.logsScroll-(m.logsViewportHeight()/2+1), 0, maxScroll)
+		return m, nil
+	case "g":
+		m.logsScroll = 0
+		return m, nil
+	case "G":
+		m.logsScroll = maxScroll
+		return m, nil
+	}
 	return m, nil
 }
 
@@ -270,7 +407,7 @@ func (m *Model) beginContextualAction() {
 			targetLabel: fmt.Sprintf("%s (pid %d, port %d)", entry.ProcessName, entry.PID, entry.Port),
 			pid:         entry.PID,
 			allowForce:  true,
-			prompt: fmt.Sprintf("%sTerminate %s (pid %d, port %d) with SIGTERM?  [y] confirm  [f] force SIGKILL  [n/esc] cancel",
+			prompt: fmt.Sprintf("%sTerminate %s (pid %d, port %d) with SIGTERM?  [y] confirm  [f] force SIGKILL  [N/Enter/Esc] cancel",
 				prefix, entry.ProcessName, entry.PID, entry.Port),
 		}
 
@@ -291,15 +428,22 @@ func (m *Model) beginContextualAction() {
 				targetLabel: label,
 				pid:         row.active.PID,
 				alias:       row.active.HostAlias,
-				prompt: fmt.Sprintf("%sStop active SSH tunnel %s (pid %d)?  [y] confirm  [n/esc] cancel",
+				prompt: fmt.Sprintf("%sStop active SSH tunnel %s (pid %d)?  [y] confirm  [N/Enter/Esc] cancel",
 					prefix, label, row.active.PID),
 			}
 		} else {
+			if !row.config.HasForwards() {
+				m.notice = notice{
+					level: noticeWarn,
+					text:  fmt.Sprintf("Host %q is a plain SSH alias with no LocalForward/RemoteForward/DynamicForward configured.", row.config.Alias),
+				}
+				return
+			}
 			m.confirm = &pendingConfirm{
 				kind:        confirmTunnelStart,
 				targetLabel: row.config.Alias,
 				alias:       row.config.Alias,
-				prompt: fmt.Sprintf("%sStart SSH tunnel %q?  [y] confirm  [n/esc] cancel",
+				prompt: fmt.Sprintf("%sStart SSH tunnel %q?  [y] confirm  [N/Enter/Esc] cancel",
 					prefix, row.config.Alias),
 			}
 		}
@@ -308,7 +452,7 @@ func (m *Model) beginContextualAction() {
 		m.confirm = &pendingConfirm{
 			kind:        confirmDNSFlush,
 			targetLabel: "dns-cache",
-			prompt: fmt.Sprintf("%sFlush macOS DNS cache (dscacheutil -flushcache; sudo mDNSResponder command shown)?  [y] confirm  [n/esc] cancel",
+			prompt: fmt.Sprintf("%sFlush macOS DNS cache (dscacheutil -flushcache; sudo mDNSResponder command shown)?  [y] confirm  [N/Enter/Esc] cancel",
 				prefix),
 		}
 
@@ -322,10 +466,10 @@ func (m *Model) beginContextualAction() {
 		if row.isBrew {
 			running := strings.EqualFold(row.brew.Status, "started")
 			act := model.ActionStart
-			prompt := fmt.Sprintf("%sStart Homebrew service %q?  [y] start  [n/esc] cancel", prefix, row.brew.Name)
+			prompt := fmt.Sprintf("%sStart Homebrew service %q?  [y] start  [N/Enter/Esc] cancel", prefix, row.brew.Name)
 			if running {
 				act = model.ActionStop
-				prompt = fmt.Sprintf("%sHomebrew service %q is started.  [y] stop  [r] restart  [n/esc] cancel", prefix, row.brew.Name)
+				prompt = fmt.Sprintf("%sHomebrew service %q is started.  [y] stop  [r] restart  [N/Enter/Esc] cancel", prefix, row.brew.Name)
 			}
 			m.confirm = &pendingConfirm{
 				kind:        confirmBrewAction,
@@ -338,10 +482,10 @@ func (m *Model) beginContextualAction() {
 		} else {
 			running := strings.EqualFold(row.container.State, "running")
 			act := model.ActionStart
-			prompt := fmt.Sprintf("%sStart container %q?  [y] start  [n/esc] cancel", prefix, row.container.Name)
+			prompt := fmt.Sprintf("%sStart container %q?  [y] start  [N/Enter/Esc] cancel", prefix, row.container.Name)
 			if running {
 				act = model.ActionStop
-				prompt = fmt.Sprintf("%sContainer %q is running.  [y] stop  [r] restart  [n/esc] cancel", prefix, row.container.Name)
+				prompt = fmt.Sprintf("%sContainer %q is running.  [y] stop  [r] restart  [N/Enter/Esc] cancel", prefix, row.container.Name)
 			}
 			m.confirm = &pendingConfirm{
 				kind:        confirmContainerAction,
@@ -358,7 +502,7 @@ func (m *Model) beginContextualAction() {
 func (m *Model) handleConfirmKey(key string) (tea.Model, tea.Cmd) {
 	c := m.confirm
 	switch key {
-	case "n", "N", "esc":
+	case "n", "N", "esc", "enter":
 		m.confirm = nil
 		m.notice = notice{level: noticeInfo, text: "Action canceled."}
 		return m, nil
@@ -374,7 +518,7 @@ func (m *Model) handleConfirmKey(key string) (tea.Model, tea.Cmd) {
 				kind:        confirmKillForce,
 				targetLabel: c.targetLabel,
 				pid:         c.pid,
-				prompt: fmt.Sprintf("%sCONFIRM FORCE KILL: send SIGKILL to %s? Unsaved data may be lost.  [y] force kill  [n/esc] cancel",
+				prompt: fmt.Sprintf("%sCONFIRM FORCE KILL: send SIGKILL to %s? Unsaved data may be lost.  [y] force kill  [N/Enter/Esc] cancel",
 					prefix, c.targetLabel),
 			}
 			return m, nil
@@ -389,7 +533,7 @@ func (m *Model) handleConfirmKey(key string) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case "y", "Y", "enter":
+	case "y", "Y":
 		m.confirm = nil
 		return m, m.executeConfirmCmd(c)
 	}
@@ -514,10 +658,30 @@ func formatActionNotice(res model.ActionResult) string {
 		parts = append(parts, fmt.Sprintf("%s %s", res.Action, res.Target))
 	}
 	if len(res.CommandLine) > 0 {
-		parts = append(parts, "cmd: "+strings.Join(res.CommandLine, " "))
+		parts = append(parts, "cmd: "+formatCommandLine(res.CommandLine))
 	}
 	if len(res.Warnings) > 0 {
 		parts = append(parts, strings.Join(res.Warnings, "; "))
 	}
 	return strings.Join(parts, " | ")
+}
+
+func formatCommandLine(parts []string) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	hasCompound := false
+	hasJoiner := false
+	for _, p := range parts {
+		if p == "&&" || p == ";" {
+			hasJoiner = true
+		}
+		if strings.Contains(strings.TrimSpace(p), " ") {
+			hasCompound = true
+		}
+	}
+	if hasCompound && !hasJoiner && len(parts) > 1 {
+		return strings.Join(parts, " && ")
+	}
+	return strings.Join(parts, " ")
 }

@@ -1,6 +1,9 @@
 package model
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Availability describes the health/readiness of a domain snapshot or subsystem.
 type Availability string
@@ -106,6 +109,11 @@ type SSHHostConfig struct {
 	SourceFile      string        `json:"source_file,omitempty"`
 }
 
+// HasForwards reports whether c configures at least one LocalForward, RemoteForward, or DynamicForward.
+func (c SSHHostConfig) HasForwards() bool {
+	return len(c.Forwards) > 0
+}
+
 // ActiveTunnel represents a live SSH client process carrying port-forward flags.
 type ActiveTunnel struct {
 	PID         int           `json:"pid"`
@@ -134,6 +142,20 @@ type TunnelsSnapshot struct {
 	Configs     []SSHHostConfig `json:"configs"`
 	Active      []ActiveTunnel  `json:"active"`
 	Conflicts   []PortConflict  `json:"conflicts,omitempty"`
+}
+
+// SplitConfigs partitions SSH configs into configured port-forwarding tunnels and plain SSH host aliases.
+func (s TunnelsSnapshot) SplitConfigs() (tunnels []SSHHostConfig, plainHosts []SSHHostConfig) {
+	tunnels = make([]SSHHostConfig, 0)
+	plainHosts = make([]SSHHostConfig, 0)
+	for _, c := range s.Configs {
+		if c.HasForwards() {
+			tunnels = append(tunnels, c)
+		} else {
+			plainHosts = append(plainHosts, c)
+		}
+	}
+	return tunnels, plainHosts
 }
 
 // StartTunnelOptions configures starting an SSH port-forward tunnel.
@@ -177,6 +199,15 @@ type EnvProxy struct {
 	Value string `json:"value"`
 }
 
+// NetworkInterface describes an active non-loopback local network interface.
+type NetworkInterface struct {
+	Name  string   `json:"name"`
+	Kind  string   `json:"kind,omitempty"`
+	IPv4  []string `json:"ipv4,omitempty"`
+	IPv6  []string `json:"ipv6,omitempty"`
+	IsVPN bool     `json:"is_vpn,omitempty"`
+}
+
 // NetworkService represents an entry from `networksetup -listallnetworkservices`.
 type NetworkService struct {
 	Name     string `json:"name"`
@@ -191,6 +222,16 @@ type DNSResolver struct {
 	Nameservers   []string `json:"nameservers,omitempty"`
 	Flags         string   `json:"flags,omitempty"`
 	Reachable     bool     `json:"reachable"`
+}
+
+// IsNoise reports whether r is an Apple built-in mDNS or reverse-ARPA placeholder resolver
+// without any configured nameservers.
+func (r DNSResolver) IsNoise() bool {
+	if len(r.Nameservers) > 0 {
+		return false
+	}
+	dom := strings.ToLower(strings.TrimSpace(r.Domain))
+	return dom == "local" || strings.HasSuffix(dom, ".in-addr.arpa") || strings.HasSuffix(dom, ".ip6.arpa")
 }
 
 // HostEntry represents a custom mapping parsed from /etc/hosts.
@@ -210,15 +251,30 @@ type ConnectivityCheck struct {
 
 // NetSnapshot captures local macOS network, proxy, DNS, and custom hosts status.
 type NetSnapshot struct {
-	Status       Availability     `json:"status"`
-	Message      string           `json:"message,omitempty"`
-	Warnings     []string         `json:"warnings,omitempty"`
-	CollectedAt  time.Time        `json:"collected_at"`
-	Services     []NetworkService `json:"services"`
-	SystemProxy  SystemProxy      `json:"system_proxy"`
-	EnvProxies   []EnvProxy       `json:"env_proxies"`
-	DNSResolvers []DNSResolver    `json:"dns_resolvers"`
-	CustomHosts  []HostEntry      `json:"custom_hosts"`
+	Status       Availability       `json:"status"`
+	Message      string             `json:"message,omitempty"`
+	Warnings     []string           `json:"warnings,omitempty"`
+	CollectedAt  time.Time          `json:"collected_at"`
+	Interfaces   []NetworkInterface `json:"interfaces"`
+	Services     []NetworkService   `json:"services"`
+	SystemProxy  SystemProxy        `json:"system_proxy"`
+	EnvProxies   []EnvProxy         `json:"env_proxies"`
+	DNSResolvers []DNSResolver      `json:"dns_resolvers"`
+	CustomHosts  []HostEntry        `json:"custom_hosts"`
+}
+
+// PrimaryDNSResolvers returns non-noise DNS resolvers and the number of hidden mDNS/ARPA resolvers.
+func (s NetSnapshot) PrimaryDNSResolvers() ([]DNSResolver, int) {
+	primary := make([]DNSResolver, 0, len(s.DNSResolvers))
+	hidden := 0
+	for _, r := range s.DNSResolvers {
+		if r.IsNoise() {
+			hidden++
+			continue
+		}
+		primary = append(primary, r)
+	}
+	return primary, hidden
 }
 
 // --- Domain (d): Docker & Homebrew Services ---

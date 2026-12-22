@@ -91,14 +91,17 @@ macops --timeout 10s
 | Key | Action |
 |---|---|
 | `1` – `5` | Jump directly to `Overview`, `Ports`, `Tunnels`, `Network`, or `Containers` |
-| `Tab` / `Shift+Tab` or `l` / `h` or `→` / `←` | Cycle tabs forward / backward |
+| `Tab` / `Shift+Tab` or `h` / `←` / `→` | Cycle tabs forward / backward (`l` also advances on tabs 1–4) |
 | `j` / `k` or `↓` / `↑` | Move selection cursor down / up |
+| `Enter` | Toggle detail drawer (full argv, CWD, PPID, elapsed, forwards, ports) |
 | `/` | Live substring filter on the active tab (`Enter` to apply, `Esc` to clear) |
-| `Esc` | Clear active filter and dismiss banner notice |
+| `a` | Toggle plain SSH hosts (Tunnels) or Apple mDNS/ARPA resolvers (Network) |
+| `l` | Preview container logs in `Containers` tab (scrollable `j`/`k`/`g`/`G`, `r` refresh, `Esc`/`q`/`l` close) |
+| `Esc` | Close detail drawer, clear active filter, and dismiss banner notice |
 | `r` | Refresh all four domains asynchronously |
-| `x` | Contextual safe action with inline confirmation (`y`/`Enter` confirm, `n`/`Esc` cancel):<br>• **Ports**: send `SIGTERM` (press `f` for two-step `SIGKILL`; protected system processes are blocked immediately)<br>• **Tunnels**: start selected configured tunnel or stop active tunnel<br>• **Network**: flush/preview macOS DNS cache<br>• **Containers**: start/stop selected container or Homebrew service (press `r` on a running target to restart) |
-| `?` | Toggle keyboard shortcuts help overlay (`?`, `Esc`, or `q` closes) |
-| `q` / `Ctrl+C` | Exit cleanly and cancel in-flight provider contexts |
+| `x` | Contextual safe action with inline `[y/N]` confirmation (`y` confirms, `N`/`Enter`/`Esc` cancels):<br>• **Ports**: send `SIGTERM` (press `f` for two-step `SIGKILL`; protected system processes are blocked immediately)<br>• **Tunnels**: start selected configured tunnel or stop active tunnel (plain SSH hosts without port forwards are refused safely)<br>• **Network**: flush/preview macOS DNS cache<br>• **Containers**: start/stop selected container or Homebrew service (press `r` on a running target to restart) |
+| `?` | Toggle scrollable keyboard shortcuts help overlay (`j`/`k` scroll; `?`, `Esc`, or `q` closes) |
+| `q` / `Ctrl+C` | Exit cleanly (`exit 0`) and cancel in-flight provider contexts |
 
 ---
 
@@ -126,17 +129,17 @@ macops --json
 # Aggregated concurrent snapshot across all 4 domains
 macops status [--json]
 
-# Ports: inspect listening sockets and safely terminate dev processes
-macops ports [list] [--json]
+# Ports: inspect or quick-filter listening sockets and safely terminate dev processes
+macops ports [list|<port|query>] [--json]
 macops ports kill <pid> [--force] [--dry-run] [--json]
 
-# Tunnels: SSH config metadata, active port forwards, conflict checks, start/stop
-macops tunnels [list] [--json]
+# Tunnels: active port forwards, configured tunnels (--all includes plain SSH hosts), conflict checks, start/stop
+macops tunnels [list] [--all] [--json]
 macops tunnels start <alias> [--dry-run] [--json]
 macops tunnels stop <pid|alias> [--dry-run] [--json]
 
-# Network: services, proxies, DNS resolvers, /etc/hosts, TCP probe, DNS flush
-macops net [status] [--json]
+# Network: active interfaces/VPN, services, proxies, primary DNS (--all includes mDNS/ARPA), /etc/hosts, TCP probe, DNS flush
+macops net [status] [--all] [--json]
 macops net check <host:port> [--json]
 macops net dns-flush [--dry-run] [--json]
 
@@ -145,6 +148,9 @@ macops docker [list] [--json]
 macops docker start|stop|restart <target> [--dry-run] [--json]
 macops docker logs <target> [--tail 100] [--json]
 macops docker brew start|stop|restart <name> [--dry-run] [--json]
+
+# Version information
+macops version [--json]
 ```
 
 #### Exit Codes & JSON Error Codes
@@ -197,7 +203,7 @@ Example `--json` error envelope (e.g., attempting to kill `launchd` PID 1):
 
 `macops` treats local developer machines as high-trust environments and enforces defense-in-depth guardrails in code:
 
-- **Zero `sudo` by default** — All inspections run unprivileged. Non-root `lsof` degrades gracefully with a clear warning instead of escalating privileges. `macops net dns-flush` runs `dscacheutil -flushcache` and prints the exact manual `sudo killall -HUP mDNSResponder` command when non-root — it never spawns interactive `sudo`.
+- **Zero `sudo` by default** — All inspections run unprivileged. Non-root `lsof` reports user-owned ports calmly with an informational note instead of escalating privileges. `macops net dns-flush` runs `dscacheutil -flushcache` and prints the exact copyable `dscacheutil -flushcache && sudo killall -HUP mDNSResponder` preview when non-root — it never spawns interactive `sudo`.
 - **Zero SSH private key reads** — `internal/tunnels` reads only `~/.ssh/config` and safe relative `Include` files (bounded depth `<= 3`, skipping key-like filenames and unsafe symlinks). It never opens `IdentityFile` targets, `id_*`, `*.pem`, or `*.key` files and exposes only a boolean `has_identity_file`.
 - **Automatic credential redaction** — Proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, etc.) pass through `model.SanitizeProxyURL` / `model.SanitizeEnvValue`, stripping embedded `user:pass@` credentials to `***@` and redacting secret/token/password/key values to `***`.
 - **Protected macOS system process denylist** — `model.CheckKillSafety` runs before any signal or `--dry-run` approval, refusing PID `<= 1`, the current `macops` PID, and 28 critical macOS daemons (`kernel_task`, `launchd`, `WindowServer`, `mDNSResponder`, `sshd`, `Dock`, `Finder`, etc.).

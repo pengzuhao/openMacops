@@ -15,7 +15,7 @@ import (
 	"github.com/penghao/macops/internal/model"
 )
 
-const nonRootWarning = "running without root; system-owned sockets may be hidden"
+const nonRootMessage = "user-owned ports (run with sudo for root sockets)"
 
 // Provider implements model.PortsProvider using macOS lsof, ps, and kill via execx.Runner.
 type Provider struct {
@@ -66,8 +66,7 @@ func (p *Provider) List(ctx context.Context) (model.PortsSnapshot, error) {
 	}
 
 	if p.geteuid() != 0 {
-		snap.Status = model.StatusDegraded
-		snap.Warnings = append(snap.Warnings, nonRootWarning)
+		snap.Message = nonRootMessage
 	}
 
 	res, err := p.runner.Run(ctx, execx.Command{
@@ -168,6 +167,9 @@ func (p *Provider) List(ctx context.Context) (model.PortsSnapshot, error) {
 		project := dctx.gitRepo
 		if project == "" && dctx.composeFile != "" {
 			project = filepath.Base(filepath.Dir(dctx.composeFile))
+		}
+		if project == "" {
+			project = extractProjectFromCWD(cwd, home)
 		}
 
 		protected, protectReason := p.checkEntryProtection(s.PID, procName, argv0, user)

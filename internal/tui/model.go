@@ -132,6 +132,12 @@ type actionDoneMsg struct {
 	err error
 }
 
+type logsLoadedMsg struct {
+	target string
+	logs   string
+	err    error
+}
+
 // Model is the Bubble Tea state machine for macops.
 type Model struct {
 	ctx       context.Context
@@ -150,9 +156,22 @@ type Model struct {
 	filters   [tabCount]string
 	filtering bool
 
-	showHelp bool
-	confirm  *pendingConfirm
-	notice   notice
+	showHelp   bool
+	helpScroll int
+	showDetail bool
+
+	showAllHosts bool
+	showAllDNS   bool
+
+	showLogs    bool
+	logsTarget  string
+	logsLoading bool
+	logsLines   []string
+	logsScroll  int
+	logsErr     string
+
+	confirm *pendingConfirm
+	notice  notice
 
 	loadingPorts   bool
 	loadingTunnels bool
@@ -204,6 +223,7 @@ func NewModel(parent context.Context, opts Options) *Model {
 			Active:  []model.ActiveTunnel{},
 		},
 		net: model.NetSnapshot{
+			Interfaces:   []model.NetworkInterface{},
 			Services:     []model.NetworkService{},
 			EnvProxies:   []model.EnvProxy{},
 			DNSResolvers: []model.DNSResolver{},
@@ -230,14 +250,24 @@ func (m *Model) ActiveTab() Tab {
 
 // Run starts the interactive Bubble Tea program in alt-screen mode.
 func Run(ctx context.Context, opts Options) error {
+	return runProgram(ctx, opts, tea.WithAltScreen())
+}
+
+func runProgram(ctx context.Context, opts Options, extraOpts ...tea.ProgramOption) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m := NewModel(ctx, opts)
 	defer m.Cancel()
 
-	prog := tea.NewProgram(
-		m,
-		tea.WithAltScreen(),
-		tea.WithContext(m.ctx),
-	)
+	// Separate Bubble Tea's program signal context (ctx) from the model's worker
+	// context (m.ctx) so pressing q/Ctrl+C cancels in-flight commands and exits
+	// cleanly via tea.Quit with exit code 0.
+	progOpts := make([]tea.ProgramOption, 0, len(extraOpts)+1)
+	progOpts = append(progOpts, extraOpts...)
+	progOpts = append(progOpts, tea.WithContext(ctx))
+
+	prog := tea.NewProgram(m, progOpts...)
 	_, err := prog.Run()
 	return err
 }
@@ -345,6 +375,7 @@ func (m *Model) fetchNetCmd() tea.Cmd {
 				snap: model.NetSnapshot{
 					Status:       model.StatusUnavailable,
 					Message:      "network provider not configured",
+					Interfaces:   []model.NetworkInterface{},
 					Services:     []model.NetworkService{},
 					EnvProxies:   []model.EnvProxy{},
 					DNSResolvers: []model.DNSResolver{},
@@ -355,6 +386,9 @@ func (m *Model) fetchNetCmd() tea.Cmd {
 		ctx, cancel := context.WithTimeout(baseCtx, timeout)
 		defer cancel()
 		snap, err := p.Inspect(ctx)
+		if snap.Interfaces == nil {
+			snap.Interfaces = []model.NetworkInterface{}
+		}
 		if snap.Services == nil {
 			snap.Services = []model.NetworkService{}
 		}
@@ -401,6 +435,24 @@ func (m *Model) fetchDockerCmd() tea.Cmd {
 	}
 }
 
+func (m *Model) fetchContainerLogsCmd(target string, tail int) tea.Cmd {
+	p := m.providers.Docker
+	baseCtx := m.ctx
+	timeout := m.timeout
+	return func() tea.Msg {
+		if p == nil {
+			return logsLoadedMsg{target: target, err: fmt.Errorf("%w: docker provider not configured", model.ErrNotAvailable)}
+		}
+		ctx, cancel := context.WithTimeout(baseCtx, timeout)
+		defer cancel()
+		logs, err := p.ContainerLogs(ctx, model.ContainerLogsOptions{
+			Target: target,
+			Tail:   tail,
+		})
+		return logsLoadedMsg{target: target, logs: logs, err: err}
+	}
+}
+
 // --- Filtered row projections ---
 
 func (m *Model) filteredPorts() []model.PortEntry {
@@ -427,9 +479,17 @@ func (m *Model) filteredTunnels() []tunnelRow {
 			out = append(out, tunnelRow{isActive: true, active: a})
 		}
 	}
-	for _, c := range m.tunnels.Configs {
-		if q == "" || strings.Contains(strings.ToLower(fmt.Sprintf("config %s %s %s %s", c.Alias, c.HostName, c.User, c.ProxyJump)), q) {
+	tunnelConfigs, plainHosts := m.tunnels.SplitConfigs()
+	for _, c := range tunnelConfigs {
+		if q == "" || strings.Contains(strings.ToLower(fmt.Sprintf("tunnel %s %s %s %s", c.Alias, c.HostName, c.User, c.ProxyJump)), q) {
 			out = append(out, tunnelRow{isActive: false, config: c})
+		}
+	}
+	if m.showAllHosts {
+		for _, c := range plainHosts {
+			if q == "" || strings.Contains(strings.ToLower(fmt.Sprintf("host %s %s %s %s", c.Alias, c.HostName, c.User, c.ProxyJump)), q) {
+				out = append(out, tunnelRow{isActive: false, config: c})
+			}
 		}
 	}
 	return out

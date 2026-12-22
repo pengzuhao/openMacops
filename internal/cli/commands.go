@@ -18,6 +18,29 @@ type containerLogsOutput struct {
 	Logs   string `json:"logs"`
 }
 
+func (a *App) runVersion(opts *GlobalOptions, args []string) error {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	registerGlobalFlags(fs, opts)
+
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if opts.Help {
+		a.printHelp("version")
+		return errHelpRequested
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("%w: version does not accept positional arguments (got %q)", model.ErrInvalidInput, pos[0])
+	}
+	if opts.JSON {
+		return a.writeJSON(map[string]string{"version": a.versionString()})
+	}
+	fmt.Fprintf(a.stdout(), "macops %s\n", a.versionString())
+	return nil
+}
+
 func (a *App) runStatus(ctx context.Context, opts *GlobalOptions, args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -82,22 +105,17 @@ func (a *App) runPorts(ctx context.Context, opts *GlobalOptions, args []string) 
 
 	switch action {
 	case "list":
-		if len(pos) > 0 {
-			return fmt.Errorf("%w: ports list takes no arguments (got %q)", model.ErrInvalidInput, pos[0])
+		if len(pos) > 1 {
+			return fmt.Errorf("%w: ports list accepts at most one filter query (got %q)", model.ErrInvalidInput, pos[1])
 		}
 		if force {
 			return fmt.Errorf("%w: --force is only valid with 'ports kill'", model.ErrInvalidInput)
 		}
-		snap, err := a.Providers.Ports.List(runCtx)
-		if err != nil {
-			return err
+		query := ""
+		if len(pos) == 1 {
+			query = pos[0]
 		}
-		snap = normalizePortsSnapshot(snap)
-		if opts.JSON {
-			return a.writeJSON(snap)
-		}
-		renderPortsSnapshot(a.stdout(), snap)
-		return nil
+		return a.listPortsWithFilter(runCtx, opts, query)
 
 	case "kill":
 		if len(pos) != 1 {
@@ -127,14 +145,64 @@ func (a *App) runPorts(ctx context.Context, opts *GlobalOptions, args []string) 
 		return nil
 
 	default:
-		return fmt.Errorf("%w: unknown ports subcommand %q (expected list or kill)", model.ErrInvalidInput, action)
+		// Treat a single positional argument (`macops ports 8080` or `macops ports node`) as a quick filter.
+		if len(pos) > 0 {
+			return fmt.Errorf("%w: unknown ports subcommand %q (expected list, kill, or a single <port|query> filter)", model.ErrInvalidInput, action)
+		}
+		if force {
+			return fmt.Errorf("%w: --force is only valid with 'ports kill'", model.ErrInvalidInput)
+		}
+		return a.listPortsWithFilter(runCtx, opts, action)
 	}
 }
 
+func (a *App) listPortsWithFilter(ctx context.Context, opts *GlobalOptions, query string) error {
+	snap, err := a.Providers.Ports.List(ctx)
+	if err != nil {
+		return err
+	}
+	snap = normalizePortsSnapshot(snap)
+	if strings.TrimSpace(query) != "" {
+		snap.Entries = filterPortEntries(snap.Entries, query)
+	}
+	if opts.JSON {
+		return a.writeJSON(snap)
+	}
+	renderPortsSnapshot(a.stdout(), snap, query)
+	return nil
+}
+
+func filterPortEntries(entries []model.PortEntry, query string) []model.PortEntry {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return entries
+	}
+	out := make([]model.PortEntry, 0, len(entries))
+	if num, err := strconv.Atoi(q); err == nil && num > 0 {
+		for _, e := range entries {
+			if e.Port == num || e.PID == num {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	lower := strings.ToLower(q)
+	for _, e := range entries {
+		hay := strings.ToLower(fmt.Sprintf("%d %s %d %s %s %s %s %s %s",
+			e.Port, e.Address, e.PID, e.ProcessName, e.Service, e.Project, e.GitRepo, e.User, e.CommandLine))
+		if strings.Contains(hay, lower) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 func (a *App) runTunnels(ctx context.Context, opts *GlobalOptions, args []string) error {
+	var showAll bool
 	fs := flag.NewFlagSet("tunnels", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	registerGlobalFlags(fs, opts)
+	fs.BoolVar(&showAll, "all", false, "include plain SSH host aliases without port forwards")
 
 	pos, err := parseInterspersed(fs, args)
 	if err != nil {
@@ -157,6 +225,10 @@ func (a *App) runTunnels(ctx context.Context, opts *GlobalOptions, args []string
 		pos = pos[1:]
 	}
 
+	if showAll && action != "list" {
+		return fmt.Errorf("%w: --all is only valid with 'tunnels list'", model.ErrInvalidInput)
+	}
+
 	runCtx, cancel := a.withTimeout(ctx, opts)
 	defer cancel()
 
@@ -171,9 +243,13 @@ func (a *App) runTunnels(ctx context.Context, opts *GlobalOptions, args []string
 		}
 		snap = normalizeTunnelsSnapshot(snap)
 		if opts.JSON {
+			if !showAll {
+				tunnelsOnly, _ := snap.SplitConfigs()
+				snap.Configs = tunnelsOnly
+			}
 			return a.writeJSON(snap)
 		}
-		renderTunnelsSnapshot(a.stdout(), snap)
+		renderTunnelsSnapshot(a.stdout(), snap, showAll)
 		return nil
 
 	case "start":
@@ -227,9 +303,11 @@ func (a *App) runTunnels(ctx context.Context, opts *GlobalOptions, args []string
 }
 
 func (a *App) runNet(ctx context.Context, opts *GlobalOptions, args []string) error {
+	var showAll bool
 	fs := flag.NewFlagSet("net", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	registerGlobalFlags(fs, opts)
+	fs.BoolVar(&showAll, "all", false, "include Apple mDNS and reverse-ARPA resolvers with no nameservers")
 
 	pos, err := parseInterspersed(fs, args)
 	if err != nil {
@@ -252,6 +330,10 @@ func (a *App) runNet(ctx context.Context, opts *GlobalOptions, args []string) er
 		pos = pos[1:]
 	}
 
+	if showAll && action != "status" {
+		return fmt.Errorf("%w: --all is only valid with 'net status'", model.ErrInvalidInput)
+	}
+
 	runCtx, cancel := a.withTimeout(ctx, opts)
 	defer cancel()
 
@@ -266,9 +348,13 @@ func (a *App) runNet(ctx context.Context, opts *GlobalOptions, args []string) er
 		}
 		snap = normalizeNetSnapshot(snap)
 		if opts.JSON {
+			if !showAll {
+				primary, _ := snap.PrimaryDNSResolvers()
+				snap.DNSResolvers = primary
+			}
 			return a.writeJSON(snap)
 		}
-		renderNetSnapshot(a.stdout(), snap)
+		renderNetSnapshot(a.stdout(), snap, showAll)
 		return nil
 
 	case "check":

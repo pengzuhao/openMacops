@@ -40,9 +40,14 @@ func renderStatusReport(w io.Writer, r model.StatusReport) {
 	fmt.Fprintf(tw, "Ports\t%s\t%s\n", statusLabel(r.Ports.Status), portsSummary)
 
 	// Tunnels summary
-	tunnelsSummary := fmt.Sprintf("%d active, %d configured", len(r.Tunnels.Active), len(r.Tunnels.Configs))
+	tunnelConfigs, plainHosts := r.Tunnels.SplitConfigs()
+	tunnelsSummary := fmt.Sprintf("%d active, %d configured %s",
+		len(r.Tunnels.Active), len(tunnelConfigs), pluralize(len(tunnelConfigs), "tunnel", "tunnels"))
+	if len(plainHosts) > 0 {
+		tunnelsSummary += fmt.Sprintf(" (%d plain SSH %s)", len(plainHosts), pluralize(len(plainHosts), "host", "hosts"))
+	}
 	if len(r.Tunnels.Conflicts) > 0 {
-		tunnelsSummary += fmt.Sprintf(", %d conflict(s)", len(r.Tunnels.Conflicts))
+		tunnelsSummary += fmt.Sprintf(", %d %s", len(r.Tunnels.Conflicts), pluralize(len(r.Tunnels.Conflicts), "conflict", "conflicts"))
 	}
 	if r.Tunnels.Message != "" {
 		tunnelsSummary += " — " + r.Tunnels.Message
@@ -51,8 +56,19 @@ func renderStatusReport(w io.Writer, r model.StatusReport) {
 
 	// Network summary
 	proxyCount := countEnabledProxies(r.Network.SystemProxy) + len(r.Network.EnvProxies)
-	netSummary := fmt.Sprintf("%d services, %d proxies, %d DNS resolvers, %d custom hosts",
-		len(r.Network.Services), proxyCount, len(r.Network.DNSResolvers), len(r.Network.CustomHosts))
+	primaryDNS, _ := r.Network.PrimaryDNSResolvers()
+	var netParts []string
+	if ifaceSummary := summarizeActiveInterfaces(r.Network.Interfaces); ifaceSummary != "" {
+		netParts = append(netParts, ifaceSummary)
+	} else {
+		netParts = append(netParts, fmt.Sprintf("%d %s", len(r.Network.Services), pluralize(len(r.Network.Services), "service", "services")))
+	}
+	netParts = append(netParts,
+		fmt.Sprintf("%d %s", proxyCount, pluralize(proxyCount, "proxy", "proxies")),
+		fmt.Sprintf("%d DNS %s", len(primaryDNS), pluralize(len(primaryDNS), "resolver", "resolvers")),
+		fmt.Sprintf("%d custom %s", len(r.Network.CustomHosts), pluralize(len(r.Network.CustomHosts), "host", "hosts")),
+	)
+	netSummary := strings.Join(netParts, ", ")
 	if r.Network.Message != "" {
 		netSummary += " — " + r.Network.Message
 	}
@@ -97,8 +113,13 @@ func renderStatusReport(w io.Writer, r model.StatusReport) {
 	}
 }
 
-func renderPortsSnapshot(w io.Writer, s model.PortsSnapshot) {
-	fmt.Fprintf(w, "Ports [%s] (%d listening)\n", statusLabel(s.Status), len(s.Entries))
+func renderPortsSnapshot(w io.Writer, s model.PortsSnapshot, filterQuery string) {
+	q := strings.TrimSpace(filterQuery)
+	if q != "" {
+		fmt.Fprintf(w, "Ports [%s] (%d listening, filter: %q)\n", statusLabel(s.Status), len(s.Entries), q)
+	} else {
+		fmt.Fprintf(w, "Ports [%s] (%d listening)\n", statusLabel(s.Status), len(s.Entries))
+	}
 	if s.Message != "" {
 		fmt.Fprintf(w, "Note: %s\n", s.Message)
 	}
@@ -106,7 +127,11 @@ func renderPortsSnapshot(w io.Writer, s model.PortsSnapshot) {
 		fmt.Fprintf(w, "WARN: %s\n", warn)
 	}
 	if len(s.Entries) == 0 {
-		fmt.Fprintln(w, "No listening TCP ports found.")
+		if q != "" {
+			fmt.Fprintf(w, "No listening TCP ports matching %q.\n", q)
+		} else {
+			fmt.Fprintln(w, "No listening TCP ports found.")
+		}
 		return
 	}
 	fmt.Fprintln(w)
@@ -132,8 +157,10 @@ func renderPortsSnapshot(w io.Writer, s model.PortsSnapshot) {
 	_ = tw.Flush()
 }
 
-func renderTunnelsSnapshot(w io.Writer, s model.TunnelsSnapshot) {
-	fmt.Fprintf(w, "Tunnels [%s] (%d active, %d configured)\n", statusLabel(s.Status), len(s.Active), len(s.Configs))
+func renderTunnelsSnapshot(w io.Writer, s model.TunnelsSnapshot, showAll bool) {
+	tunnelConfigs, plainHosts := s.SplitConfigs()
+	fmt.Fprintf(w, "Tunnels [%s] (%d active, %d configured %s)\n",
+		statusLabel(s.Status), len(s.Active), len(tunnelConfigs), pluralize(len(tunnelConfigs), "tunnel", "tunnels"))
 	if s.Message != "" {
 		fmt.Fprintf(w, "Note: %s\n", s.Message)
 	}
@@ -155,18 +182,34 @@ func renderTunnelsSnapshot(w io.Writer, s model.TunnelsSnapshot) {
 		_ = tw.Flush()
 	}
 
-	fmt.Fprintln(w, "\nSSH Host Configs:")
-	if len(s.Configs) == 0 {
+	fmt.Fprintln(w, "\nConfigured Tunnels:")
+	if len(tunnelConfigs) == 0 {
 		fmt.Fprintln(w, "  (none)")
 	} else {
 		tw := newTabWriter(w)
 		fmt.Fprintln(tw, "ALIAS\tHOSTNAME\tUSER\tPROXYJUMP\tFORWARDS")
-		for _, c := range s.Configs {
+		for _, c := range tunnelConfigs {
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
 				c.Alias, fallbackDash(c.HostName), fallbackDash(c.User),
 				fallbackDash(c.ProxyJump), formatForwards(c.Forwards))
 		}
 		_ = tw.Flush()
+	}
+
+	if len(plainHosts) > 0 {
+		if showAll {
+			fmt.Fprintln(w, "\nPlain SSH Hosts (no port forwards):")
+			tw := newTabWriter(w)
+			fmt.Fprintln(tw, "ALIAS\tHOSTNAME\tUSER\tPROXYJUMP")
+			for _, c := range plainHosts {
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+					c.Alias, fallbackDash(c.HostName), fallbackDash(c.User), fallbackDash(c.ProxyJump))
+			}
+			_ = tw.Flush()
+		} else {
+			fmt.Fprintf(w, "\nNote: %d plain SSH %s without port forwards hidden (use --all to show).\n",
+				len(plainHosts), pluralize(len(plainHosts), "host", "hosts"))
+		}
 	}
 
 	if len(s.Conflicts) > 0 {
@@ -181,13 +224,28 @@ func renderTunnelsSnapshot(w io.Writer, s model.TunnelsSnapshot) {
 	}
 }
 
-func renderNetSnapshot(w io.Writer, s model.NetSnapshot) {
+func renderNetSnapshot(w io.Writer, s model.NetSnapshot, showAll bool) {
 	fmt.Fprintf(w, "Network [%s]\n", statusLabel(s.Status))
 	if s.Message != "" {
 		fmt.Fprintf(w, "Note: %s\n", s.Message)
 	}
 	for _, warn := range s.Warnings {
 		fmt.Fprintf(w, "WARN: %s\n", warn)
+	}
+
+	if len(s.Interfaces) > 0 {
+		fmt.Fprintln(w, "\nActive Interfaces:")
+		tw := newTabWriter(w)
+		fmt.Fprintln(tw, "INTERFACE\tKIND\tIPV4\tIPV6")
+		for _, iface := range s.Interfaces {
+			kind := fallbackDash(iface.Kind)
+			if iface.IsVPN {
+				kind = "vpn"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+				iface.Name, kind, fallbackDash(strings.Join(iface.IPv4, ", ")), fallbackDash(strings.Join(iface.IPv6, ", ")))
+		}
+		_ = tw.Flush()
 	}
 
 	fmt.Fprintln(w, "\nNetwork Services:")
@@ -227,17 +285,27 @@ func renderNetSnapshot(w io.Writer, s model.NetSnapshot) {
 		_ = tw.Flush()
 	}
 
+	resolvers := s.DNSResolvers
+	hiddenDNS := 0
+	if !showAll {
+		resolvers, hiddenDNS = s.PrimaryDNSResolvers()
+	}
+
 	fmt.Fprintln(w, "\nDNS Resolvers:")
-	if len(s.DNSResolvers) == 0 {
+	if len(resolvers) == 0 {
 		fmt.Fprintln(w, "  (none)")
 	} else {
 		tw = newTabWriter(w)
 		fmt.Fprintln(tw, "#\tDOMAIN\tNAMESERVERS\tREACHABLE")
-		for _, d := range s.DNSResolvers {
+		for _, d := range resolvers {
 			ns := strings.Join(d.Nameservers, ", ")
 			fmt.Fprintf(tw, "%d\t%s\t%s\t%t\n", d.Index, fallbackDash(d.Domain), fallbackDash(ns), d.Reachable)
 		}
 		_ = tw.Flush()
+	}
+	if hiddenDNS > 0 {
+		fmt.Fprintf(w, "Note: %d system mDNS/ARPA %s hidden (use --all to show).\n",
+			hiddenDNS, pluralize(hiddenDNS, "resolver", "resolvers"))
 	}
 
 	if len(s.CustomHosts) > 0 {
@@ -329,7 +397,7 @@ func renderActionResult(w io.Writer, res model.ActionResult) {
 	}
 	fmt.Fprintf(w, "%s %s\n", prefix, summary)
 	if len(res.CommandLine) > 0 {
-		fmt.Fprintf(w, "command: %s\n", strings.Join(res.CommandLine, " "))
+		fmt.Fprintf(w, "command: %s\n", formatCommandLine(res.CommandLine))
 	}
 	if res.RequiresSudo {
 		fmt.Fprintln(w, "note: requires sudo for full effect")
@@ -376,6 +444,61 @@ func formatForwards(fwds []model.ForwardSpec) string {
 			parts = append(parts, fmt.Sprintf("R:%d->%s:%d", f.BindPort, f.TargetHost, f.TargetPort))
 		default:
 			parts = append(parts, fmt.Sprintf("L:%d->%s:%d", f.BindPort, f.TargetHost, f.TargetPort))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func pluralize(n int, singular, plural string) string {
+	if n == 1 {
+		return singular
+	}
+	return plural
+}
+
+func formatCommandLine(parts []string) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	hasCompound := false
+	hasJoiner := false
+	for _, p := range parts {
+		if p == "&&" || p == ";" {
+			hasJoiner = true
+		}
+		if strings.Contains(strings.TrimSpace(p), " ") {
+			hasCompound = true
+		}
+	}
+	if hasCompound && !hasJoiner && len(parts) > 1 {
+		return strings.Join(parts, " && ")
+	}
+	return strings.Join(parts, " ")
+}
+
+func summarizeActiveInterfaces(ifaces []model.NetworkInterface) string {
+	if len(ifaces) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, iface := range ifaces {
+		addr := ""
+		if len(iface.IPv4) > 0 {
+			addr = iface.IPv4[0]
+		} else if len(iface.IPv6) > 0 {
+			addr = iface.IPv6[0]
+		}
+		if iface.IsVPN {
+			if addr != "" {
+				parts = append(parts, fmt.Sprintf("VPN %s (%s)", iface.Name, addr))
+			} else {
+				parts = append(parts, fmt.Sprintf("VPN %s", iface.Name))
+			}
+		} else if addr != "" {
+			parts = append(parts, fmt.Sprintf("%s %s", iface.Name, addr))
+		}
+		if len(parts) >= 2 {
+			break
 		}
 	}
 	return strings.Join(parts, ", ")

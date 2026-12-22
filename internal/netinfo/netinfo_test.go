@@ -107,6 +107,12 @@ resolver #1
 			v, ok := envMap[k]
 			return v, ok
 		}),
+		WithInterfacesFunc(func() ([]model.NetworkInterface, error) {
+			return []model.NetworkInterface{
+				{Name: "en0", Kind: "en", IPv4: []string{"192.168.1.10"}},
+				{Name: "utun4", Kind: "vpn", IPv4: []string{"198.18.0.1"}, IsVPN: true},
+			}, nil
+		}),
 		WithNowFunc(func() time.Time { return fixedTime }),
 	)
 
@@ -120,6 +126,11 @@ resolver #1
 	}
 	if !snap.CollectedAt.Equal(fixedTime) {
 		t.Fatalf("unexpected CollectedAt: %v", snap.CollectedAt)
+	}
+
+	// Verify active interfaces including VPN hint.
+	if len(snap.Interfaces) != 2 || snap.Interfaces[0].Name != "en0" || !snap.Interfaces[1].IsVPN {
+		t.Fatalf("unexpected Interfaces: %+v", snap.Interfaces)
 	}
 
 	// Verify services.
@@ -207,6 +218,7 @@ func TestInspect_GracefulDegradationAndNonNullJSON(t *testing.T) {
 		runner,
 		WithHostsPath(filepath.Join(t.TempDir(), "missing-hosts")),
 		WithEnvLookup(func(string) (string, bool) { return "", false }),
+		WithInterfacesFunc(func() ([]model.NetworkInterface, error) { return nil, nil }),
 	)
 
 	snap, err := p.Inspect(context.Background())
@@ -225,7 +237,7 @@ func TestInspect_GracefulDegradationAndNonNullJSON(t *testing.T) {
 		t.Fatalf("json.Marshal: %v", err)
 	}
 	s := string(rawJSON)
-	for _, field := range []string{`"env_proxies":[]`, `"dns_resolvers":[]`, `"custom_hosts":[]`} {
+	for _, field := range []string{`"interfaces":[]`, `"env_proxies":[]`, `"dns_resolvers":[]`, `"custom_hosts":[]`} {
 		if !strings.Contains(s, field) {
 			t.Fatalf("expected non-null empty array %s in JSON: %s", field, s)
 		}
@@ -306,9 +318,12 @@ func TestFlushDNS_DryRunAndNonRootNeverInvokesSudo(t *testing.T) {
 		if !res.DryRun || !res.Succeeded || !res.RequiresSudo {
 			t.Fatalf("unexpected dry-run result: %+v", res)
 		}
-		wantCmds := []string{"dscacheutil -flushcache", "sudo killall -HUP mDNSResponder"}
+		wantCmds := []string{"dscacheutil", "-flushcache", "&&", "sudo", "killall", "-HUP", "mDNSResponder"}
 		if !slices.Equal(res.CommandLine, wantCmds) {
 			t.Fatalf("CommandLine mismatch:\n got: %v\nwant: %v", res.CommandLine, wantCmds)
+		}
+		if got := strings.Join(res.CommandLine, " "); got != "dscacheutil -flushcache && sudo killall -HUP mDNSResponder" {
+			t.Fatalf("joined CommandLine = %q", got)
 		}
 		if len(runner.Calls()) != 0 {
 			t.Fatalf("dry-run must not execute commands, got %v", runner.Calls())
@@ -369,4 +384,35 @@ func TestFlushDNS_DryRunAndNonRootNeverInvokesSudo(t *testing.T) {
 			t.Fatalf("expected ErrNotAvailable, got %v", err)
 		}
 	})
+}
+
+func TestDNSResolverNoiseFilteringAndInterfaceKind(t *testing.T) {
+	snap := model.NetSnapshot{
+		DNSResolvers: []model.DNSResolver{
+			{Index: 1, Nameservers: []string{"1.1.1.1"}, Reachable: true},
+			{Index: 2, Domain: "local", Reachable: false},
+			{Index: 3, Domain: "254.169.in-addr.arpa", Reachable: false},
+			{Index: 4, Domain: "8.e.f.ip6.arpa", Reachable: false},
+			{Index: 5, Domain: "corp.local", Nameservers: []string{"10.0.0.53"}, Reachable: true},
+			{Index: 6, Domain: "local", Nameservers: []string{"127.0.0.1"}, Reachable: true},
+		},
+	}
+
+	primary, hidden := snap.PrimaryDNSResolvers()
+	if hidden != 3 {
+		t.Fatalf("hidden = %d, want 3", hidden)
+	}
+	if len(primary) != 3 {
+		t.Fatalf("len(primary) = %d, want 3 (%+v)", len(primary), primary)
+	}
+	if primary[0].Index != 1 || primary[1].Index != 5 || primary[2].Index != 6 {
+		t.Fatalf("unexpected primary resolvers: %+v", primary)
+	}
+
+	if kind, vpn := classifyInterfaceKind("utun4"); kind != "vpn" || !vpn {
+		t.Errorf("utun4: got kind=%q vpn=%v", kind, vpn)
+	}
+	if kind, vpn := classifyInterfaceKind("en0"); kind != "en" || vpn {
+		t.Errorf("en0: got kind=%q vpn=%v", kind, vpn)
+	}
 }

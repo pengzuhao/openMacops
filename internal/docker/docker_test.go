@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -956,4 +958,94 @@ func TestBrewServiceAction(t *testing.T) {
 			t.Fatalf("missing formula err = %v, want ErrNotFound", err)
 		}
 	})
+}
+
+func TestInspectBrewFastPlistAndLaunchctl(t *testing.T) {
+	prefix := t.TempDir()
+	home := t.TempDir()
+
+	// Create fake Homebrew prefix with canonical `redis`, duplicate versioned `redis@8.2`, `unbound`, and `postgresql@16`.
+	for _, rel := range []string{
+		"opt/redis/homebrew.mxcl.redis.plist",
+		"opt/redis@8.2/homebrew.mxcl.redis.plist",
+		"opt/unbound/homebrew.mxcl.unbound.plist",
+		"opt/postgresql@16/homebrew.mxcl.postgresql@16.plist",
+		"opt/nginx/homebrew.mxcl.nginx.plist",
+	} {
+		full := filepath.Join(prefix, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("<plist/>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Register postgresql@16 in user LaunchAgents.
+	agentPlist := filepath.Join(home, "Library", "LaunchAgents", "homebrew.mxcl.postgresql@16.plist")
+	if err := os.MkdirAll(filepath.Dir(agentPlist), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(agentPlist, []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mock := execx.NewMockRunner()
+	mock.StubPath("brew", filepath.Join(prefix, "bin", "brew"), nil)
+	mock.Stub("launchctl", []string{"list"}, execx.Result{
+		Stdout: strings.Join([]string{
+			"PID\tStatus\tLabel",
+			"-\t0\tcom.apple.Finder",
+			"4321\t0\thomebrew.mxcl.postgresql@16",
+			"-\t78\thomebrew.mxcl.nginx",
+		}, "\n"),
+	}, nil)
+
+	p := NewProviderWithOptions(
+		mock,
+		WithEnvLookup(func(k string) string {
+			if k == "HOMEBREW_PREFIX" {
+				return prefix
+			}
+			return ""
+		}),
+		WithHomeDir(home),
+		WithPathExists(func(path string) bool {
+			_, err := os.Stat(path)
+			return err == nil
+		}),
+		WithReadDir(func(path string) ([]os.DirEntry, error) {
+			// Isolate from real host /Library/LaunchDaemons during unit test.
+			if path == "/Library/LaunchDaemons" {
+				return nil, os.ErrNotExist
+			}
+			return os.ReadDir(path)
+		}),
+		WithCurrentUser(func() string { return "alice" }),
+	)
+
+	snap, err := p.List(context.Background())
+	if err != nil {
+		t.Fatalf("List() unexpected error: %v", err)
+	}
+	if snap.BrewStatus != model.StatusAvailable {
+		t.Fatalf("BrewStatus = %q, want available (msg=%q)", snap.BrewStatus, snap.BrewMessage)
+	}
+
+	// Must NOT have invoked slow `brew services` Ruby CLI at all.
+	for _, c := range mock.Calls() {
+		if c.Name == "brew" {
+			t.Fatalf("fast path should not invoke brew CLI, got call: %+v", c)
+		}
+	}
+
+	want := []model.BrewService{
+		{Name: "nginx", Status: "error", User: "alice", File: filepath.Join(prefix, "opt/nginx/homebrew.mxcl.nginx.plist")},
+		{Name: "postgresql@16", Status: "started", User: "alice", File: agentPlist, PID: 4321},
+		{Name: "redis", Status: "none", File: filepath.Join(prefix, "opt/redis/homebrew.mxcl.redis.plist")},
+		{Name: "unbound", Status: "none", File: filepath.Join(prefix, "opt/unbound/homebrew.mxcl.unbound.plist")},
+	}
+	if !slices.Equal(snap.BrewServices, want) {
+		t.Fatalf("BrewServices mismatch:\n got: %+v\nwant: %+v", snap.BrewServices, want)
+	}
 }

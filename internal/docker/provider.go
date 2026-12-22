@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -67,6 +69,24 @@ func WithNow(fn func() time.Time) Option {
 	}
 }
 
+// WithReadDir overrides directory listing used for fast Homebrew plist discovery (defaults to os.ReadDir).
+func WithReadDir(fn func(string) ([]os.DirEntry, error)) Option {
+	return func(p *Provider) {
+		if fn != nil {
+			p.readDir = fn
+		}
+	}
+}
+
+// WithCurrentUser overrides current username resolution (defaults to os/user.Current).
+func WithCurrentUser(fn func() string) Option {
+	return func(p *Provider) {
+		if fn != nil {
+			p.currentUser = fn
+		}
+	}
+}
+
 // Provider inspects Docker/OrbStack/Colima containers and Homebrew services and executes safe lifecycle actions.
 type Provider struct {
 	runner       execx.Runner
@@ -74,6 +94,8 @@ type Provider struct {
 	homeDir      func() (string, error)
 	pathExists   func(string) bool
 	evalSymlinks func(string) (string, error)
+	readDir      func(string) ([]os.DirEntry, error)
+	currentUser  func() string
 	now          func() time.Time
 }
 
@@ -96,7 +118,14 @@ func NewProviderWithOptions(runner execx.Runner, opts ...Option) *Provider {
 			return err == nil
 		},
 		evalSymlinks: filepath.EvalSymlinks,
-		now:          time.Now,
+		readDir:      os.ReadDir,
+		currentUser: func() string {
+			if u, err := user.Current(); err == nil && strings.TrimSpace(u.Username) != "" {
+				return u.Username
+			}
+			return os.Getenv("USER")
+		},
+		now: time.Now,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -233,8 +262,27 @@ func (p *Provider) inspectBrew(ctx context.Context) brewResult {
 		services: []model.BrewService{},
 	}
 
-	if _, err := p.runner.LookPath("brew"); err != nil {
+	brewPath, err := p.runner.LookPath("brew")
+	if err != nil {
 		out.message = "homebrew not installed"
+		return out
+	}
+
+	// Fast native macOS path: read Homebrew service plists directly and query `launchctl list`
+	// (~25ms vs 4-9s Ruby startup for `brew services`), avoiding timeouts under the 5s default.
+	if fastServices, handled, fastErr := p.inspectBrewFast(ctx, brewPath); handled {
+		if fastErr != nil {
+			if errors.Is(fastErr, execx.ErrCanceled) || errors.Is(fastErr, context.Canceled) {
+				out.message = "brew services canceled"
+			} else if errors.Is(fastErr, execx.ErrTimeout) || errors.Is(fastErr, context.DeadlineExceeded) {
+				out.message = "brew services timed out"
+			} else {
+				out.message = classifyBrewUnavailableMessage(fastErr, "")
+			}
+			return out
+		}
+		out.status = model.StatusAvailable
+		out.services = fastServices
 		return out
 	}
 
@@ -276,6 +324,191 @@ func (p *Provider) inspectBrew(ctx context.Context) brewResult {
 	out.status = model.StatusAvailable
 	out.services = parseBrewServicesTable(listRes.Stdout)
 	return out
+}
+
+// inspectBrewFast discovers Homebrew background services by scanning installed plist files
+// under <HOMEBREW_PREFIX>/opt/*, ~/Library/LaunchAgents, and /Library/LaunchDaemons, then
+// enriching live PID/status via a single fast `launchctl list` call.
+// Returns handled=false when the local Homebrew opt directory or launchctl is unavailable so
+// callers can fall back cleanly to the `brew services` CLI.
+func (p *Provider) inspectBrewFast(ctx context.Context, brewPath string) ([]model.BrewService, bool, error) {
+	prefix := p.resolveBrewPrefix(brewPath)
+	if prefix == "" {
+		return nil, false, nil
+	}
+	optDir := filepath.Join(prefix, "opt")
+	if !p.pathExists(optDir) {
+		return nil, false, nil
+	}
+
+	lctlRes, lctlErr := p.runner.Run(ctx, execx.Command{
+		Name: "launchctl",
+		Args: []string{"list"},
+	})
+	if lctlErr != nil {
+		if errors.Is(lctlErr, execx.ErrCanceled) || errors.Is(lctlErr, context.Canceled) ||
+			errors.Is(lctlErr, execx.ErrTimeout) || errors.Is(lctlErr, context.DeadlineExceeded) {
+			return nil, true, lctlErr
+		}
+		return nil, false, nil
+	}
+
+	launchMap := parseLaunchctlList(lctlRes.Stdout)
+
+	type svcRecord struct {
+		name            string
+		optFile         string
+		optDirMatched   bool
+		agentFile       string
+		daemonFile      string
+		launchEntry     launchctlEntry
+		hasLaunchEntry  bool
+	}
+	records := make(map[string]*svcRecord)
+	getRec := func(name string) *svcRecord {
+		r, ok := records[name]
+		if !ok {
+			r = &svcRecord{name: name}
+			records[name] = r
+		}
+		return r
+	}
+
+	// 1. Scan <prefix>/opt/* for installed Homebrew service plists.
+	if optEntries, err := p.readDir(optDir); err == nil {
+		for _, entry := range optEntries {
+			formulaDir := filepath.Join(optDir, entry.Name())
+			subEntries, subErr := p.readDir(formulaDir)
+			if subErr != nil {
+				continue
+			}
+			for _, sub := range subEntries {
+				if sub.IsDir() {
+					continue
+				}
+				svcName, ok := parseBrewPlistServiceName(sub.Name())
+				if !ok {
+					continue
+				}
+				rec := getRec(svcName)
+				fullPath := filepath.Join(formulaDir, sub.Name())
+				// Prefer the canonical formula directory (e.g. `redis` over `redis@8.2`).
+				exactMatch := entry.Name() == svcName
+				if rec.optFile == "" || (exactMatch && !rec.optDirMatched) {
+					rec.optFile = fullPath
+					rec.optDirMatched = exactMatch
+				}
+			}
+		}
+	}
+
+	// 2. Scan ~/Library/LaunchAgents and /Library/LaunchDaemons for registered Homebrew plists.
+	if home, err := p.homeDir(); err == nil && strings.TrimSpace(home) != "" {
+		agentsDir := filepath.Join(home, "Library", "LaunchAgents")
+		if entries, err := p.readDir(agentsDir); err == nil {
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				if svcName, ok := parseBrewPlistServiceName(e.Name()); ok {
+					getRec(svcName).agentFile = filepath.Join(agentsDir, e.Name())
+				}
+			}
+		}
+	}
+	const daemonsDir = "/Library/LaunchDaemons"
+	if entries, err := p.readDir(daemonsDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			if svcName, ok := parseBrewPlistServiceName(e.Name()); ok {
+				getRec(svcName).daemonFile = filepath.Join(daemonsDir, e.Name())
+			}
+		}
+	}
+
+	// 3. Merge live launchctl entries for Homebrew services.
+	for svcName, entry := range launchMap {
+		rec := getRec(svcName)
+		rec.launchEntry = entry
+		rec.hasLaunchEntry = true
+	}
+
+	curUser := ""
+	if p.currentUser != nil {
+		curUser = strings.TrimSpace(p.currentUser())
+	}
+
+	names := make([]string, 0, len(records))
+	for name := range records {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	services := make([]model.BrewService, 0, len(names))
+	for _, name := range names {
+		rec := records[name]
+		svc := model.BrewService{
+			Name:   name,
+			Status: "none",
+			File:   rec.optFile,
+		}
+		if rec.agentFile != "" {
+			svc.File = rec.agentFile
+			svc.User = curUser
+		} else if rec.daemonFile != "" {
+			svc.File = rec.daemonFile
+			svc.User = "root"
+		}
+
+		switch {
+		case rec.hasLaunchEntry:
+			if svc.User == "" {
+				svc.User = curUser
+			}
+			switch {
+			case rec.launchEntry.PID > 0:
+				svc.Status = "started"
+				svc.PID = rec.launchEntry.PID
+			case rec.launchEntry.ExitCode != 0:
+				svc.Status = "error"
+			default:
+				svc.Status = "stopped"
+			}
+		case rec.daemonFile != "":
+			// Root LaunchDaemon plists are managed in the system domain and not listed by non-root `launchctl list`.
+			svc.Status = "started"
+		case rec.agentFile != "":
+			svc.Status = "stopped"
+		default:
+			svc.Status = "none"
+		}
+
+		services = append(services, svc)
+	}
+
+	return services, true, nil
+}
+
+func (p *Provider) resolveBrewPrefix(brewPath string) string {
+	if prefix := strings.TrimSpace(p.envLookup("HOMEBREW_PREFIX")); prefix != "" {
+		return filepath.Clean(prefix)
+	}
+	resolved := strings.TrimSpace(brewPath)
+	if resolved == "" {
+		return ""
+	}
+	if p.evalSymlinks != nil {
+		if target, err := p.evalSymlinks(resolved); err == nil && strings.TrimSpace(target) != "" {
+			resolved = target
+		}
+	}
+	binDir := filepath.Dir(resolved)
+	if filepath.Base(binDir) == "bin" {
+		return filepath.Dir(binDir)
+	}
+	return ""
 }
 
 // ContainerAction runs `docker start|stop|restart <target>` or returns a preview when dryRun is true.

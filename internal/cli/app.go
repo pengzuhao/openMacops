@@ -198,6 +198,8 @@ var errHelpRequested = errors.New("help requested")
 
 func (a *App) dispatch(ctx context.Context, subcmd string, args []string, opts *GlobalOptions) error {
 	switch subcmd {
+	case "version":
+		return a.runVersion(opts, args)
 	case "status":
 		return a.runStatus(ctx, opts, args)
 	case "ports":
@@ -208,6 +210,11 @@ func (a *App) dispatch(ctx context.Context, subcmd string, args []string, opts *
 		return a.runNet(ctx, opts, args)
 	case "docker":
 		return a.runDocker(ctx, opts, args)
+	case "kill":
+		if len(args) > 0 {
+			return fmt.Errorf("%w: 'kill' is a subcommand of 'ports' — try: macops ports kill %s", model.ErrInvalidInput, strings.Join(args, " "))
+		}
+		return fmt.Errorf("%w: 'kill' is a subcommand of 'ports' — try: macops ports kill <pid> [--force] [--dry-run]", model.ErrInvalidInput)
 	default:
 		return fmt.Errorf("%w: unknown command %q (run 'macops --help' for usage)", model.ErrInvalidInput, subcmd)
 	}
@@ -344,6 +351,15 @@ func (a *App) handleError(jsonMode bool, err error) int {
 
 func (a *App) printHelp(topic string) {
 	switch topic {
+	case "version":
+		fmt.Fprint(a.stdout(), `Usage: macops version [--json]
+
+Print macops version information.
+
+Global Flags:
+  --json               Emit deterministic JSON output
+  -h, --help           Show help
+`)
 	case "status":
 		fmt.Fprint(a.stdout(), `Usage: macops status [flags]
 
@@ -357,11 +373,12 @@ Global Flags:
 `)
 	case "ports":
 		fmt.Fprint(a.stdout(), `Usage:
-  macops ports [list] [flags]
+  macops ports [list|<port|query>] [flags]
   macops ports kill <pid> [--force] [--dry-run] [flags]
 
 Subcommands:
-  list                 List listening TCP ports and owning processes (default)
+  list [query]         List listening TCP ports and owning processes (default)
+  <port|query>         Quick-filter listening ports by port/PID or substring
   kill <pid>           Safely terminate a process (SIGTERM; --force for SIGKILL)
 
 Flags:
@@ -373,16 +390,17 @@ Flags:
 `)
 	case "tunnels":
 		fmt.Fprint(a.stdout(), `Usage:
-  macops tunnels [list] [flags]
+  macops tunnels [list] [--all] [flags]
   macops tunnels start <alias> [--dry-run] [flags]
   macops tunnels stop <pid|alias> [--dry-run] [flags]
 
 Subcommands:
-  list                 List ~/.ssh/config hosts, active tunnels, and port conflicts (default)
+  list                 List active tunnels, configured port forwards, and conflicts (default)
   start <alias>        Start a configured SSH port-forward tunnel
   stop <pid|alias>     Stop an active SSH port-forward tunnel by PID or alias
 
 Flags:
+  --all                Include plain SSH host aliases without port forwards
   --dry-run            Preview action without spawning or stopping ssh
   --json               Emit deterministic JSON output
   --timeout duration   Override command timeout (default 5s)
@@ -390,16 +408,17 @@ Flags:
 `)
 	case "net":
 		fmt.Fprint(a.stdout(), `Usage:
-  macops net [status] [flags]
+  macops net [status] [--all] [flags]
   macops net check <host:port> [flags]
   macops net dns-flush [--dry-run] [flags]
 
 Subcommands:
-  status               Inspect network services, proxies, DNS resolvers, and /etc/hosts (default)
+  status               Inspect active interfaces, services, proxies, DNS, and /etc/hosts (default)
   check <host:port>    Run TCP reachability and latency probe
   dns-flush            Flush user DNS cache and print/preview sudo mDNSResponder command
 
 Flags:
+  --all                Include Apple mDNS and reverse-ARPA resolvers with no nameservers
   --dry-run            Preview DNS flush commands without executing
   --json               Emit deterministic JSON output
   --timeout duration   Override command timeout (default 5s)
@@ -436,18 +455,19 @@ func (a *App) printRootHelp() {
 Usage:
   macops                                       Launch TUI on TTY; status summary on non-TTY
   macops status [--json]                       Aggregate snapshot of all 4 domains
-  macops ports [list] [--json]                 List listening ports & processes
+  macops ports [list|<port|query>] [--json]    List or quick-filter listening ports & processes
   macops ports kill <pid> [--force] [--dry-run] [--json]
-  macops tunnels [list] [--json]               List SSH configs, active tunnels & conflicts
+  macops tunnels [list] [--all] [--json]       List SSH tunnels, configs & port conflicts
   macops tunnels start <alias> [--dry-run] [--json]
   macops tunnels stop <pid|alias> [--dry-run] [--json]
-  macops net [status] [--json]                 Network services, proxies, DNS, /etc/hosts
+  macops net [status] [--all] [--json]         Interfaces, services, proxies, DNS, /etc/hosts
   macops net check <host:port> [--json]        TCP connectivity & latency check
   macops net dns-flush [--dry-run] [--json]    Flush/preview macOS DNS cache
   macops docker [list] [--json]                Containers + Homebrew services
   macops docker start|stop|restart <target> [--dry-run] [--json]
   macops docker logs <target> [--tail 100] [--json]
   macops docker brew start|stop|restart <name> [--dry-run] [--json]
+  macops version [--json]                      Print version information
 
 Global Flags:
   --json               Emit deterministic JSON output to stdout

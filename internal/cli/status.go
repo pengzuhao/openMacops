@@ -163,6 +163,9 @@ func normalizeTunnelsSnapshot(s model.TunnelsSnapshot) model.TunnelsSnapshot {
 }
 
 func normalizeNetSnapshot(s model.NetSnapshot) model.NetSnapshot {
+	if s.Interfaces == nil {
+		s.Interfaces = []model.NetworkInterface{}
+	}
 	if s.Services == nil {
 		s.Services = []model.NetworkService{}
 	}

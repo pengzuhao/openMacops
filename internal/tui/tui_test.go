@@ -3,11 +3,13 @@ package tui
 import (
 	"context"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/penghao/macops/internal/model"
 )
 
@@ -134,9 +136,9 @@ func sampleProviders() (*stubPorts, *stubTunnels, *stubNet, *stubDocker) {
 		snap: model.PortsSnapshot{
 			Status: model.StatusAvailable,
 			Entries: []model.PortEntry{
-				{Port: 80, PID: 100, ProcessName: "launchd", User: "root", Protected: true, ProtectReason: "system denylist"},
-				{Port: 3000, PID: 4201, ProcessName: "node", Service: "node", GitRepo: "web-app", User: "dev", Protected: false},
-				{Port: 5432, PID: 4202, ProcessName: "postgres", Service: "postgres", GitRepo: "api-svc", User: "dev", Protected: false},
+				{Port: 80, PID: 100, PPID: 1, ProcessName: "launchd", User: "root", Elapsed: "10:00", Protected: true, ProtectReason: "system denylist"},
+				{Port: 3000, PID: 4201, PPID: 900, ProcessName: "node", Service: "vite", GitRepo: "web-app", User: "dev", Elapsed: "01:15", CWD: "/Users/dev/web-app", CommandLine: "/opt/homebrew/bin/node ./node_modules/vite/bin/vite.js --port 3000", Protected: false},
+				{Port: 5432, PID: 4202, PPID: 1, ProcessName: "postgres", Service: "postgres", GitRepo: "api-svc", User: "dev", Elapsed: "05:00", CWD: "/Users/dev/api-svc", CommandLine: "postgres -D /opt/homebrew/var/pg", Protected: false},
 			},
 		},
 	}
@@ -147,18 +149,25 @@ func sampleProviders() (*stubPorts, *stubTunnels, *stubNet, *stubDocker) {
 				{PID: 7777, HostAlias: "prod-bastion", User: "ops", Forwards: []model.ForwardSpec{{Type: model.ForwardLocal, BindPort: 15432, TargetHost: "10.0.0.2", TargetPort: 5432}}},
 			},
 			Configs: []model.SSHHostConfig{
-				{Alias: "staging-db", HostName: "10.1.0.5", User: "ops"},
+				{Alias: "staging-db", HostName: "10.1.0.5", User: "ops", Forwards: []model.ForwardSpec{{Type: model.ForwardLocal, BindPort: 5432, TargetHost: "127.0.0.1", TargetPort: 5432}}},
+				{Alias: "plain-ssh-box", HostName: "10.1.0.9", User: "ops"},
 			},
 		},
 	}
 	sn := &stubNet{
 		snap: model.NetSnapshot{
-			Status:      model.StatusAvailable,
+			Status: model.StatusAvailable,
+			Interfaces: []model.NetworkInterface{
+				{Name: "en0", Kind: "en", IPv4: []string{"192.168.1.10"}},
+				{Name: "utun4", Kind: "vpn", IPv4: []string{"198.18.0.1"}, IsVPN: true},
+			},
 			Services:    []model.NetworkService{{Name: "Wi-Fi", Disabled: false}},
 			SystemProxy: model.SystemProxy{HTTP: model.ProxyEndpoint{Enabled: true, Host: "127.0.0.1", Port: 7890}},
 			EnvProxies:  []model.EnvProxy{{Key: "HTTPS_PROXY", Value: "http://***@proxy:8080"}},
 			DNSResolvers: []model.DNSResolver{
-				{Index: 1, Domain: "local", Nameservers: []string{"1.1.1.1"}, Reachable: true},
+				{Index: 1, Domain: "lan", Nameservers: []string{"1.1.1.1"}, Reachable: true},
+				{Index: 2, Domain: "local", Reachable: false},
+				{Index: 3, Domain: "254.169.in-addr.arpa", Reachable: false},
 			},
 			CustomHosts: []model.HostEntry{{IP: "127.0.0.1", Hostnames: []string{"api.local"}}},
 		},
@@ -518,6 +527,193 @@ func TestSigtermConfirmCancelAndCtrlCInFilterMode(t *testing.T) {
 	case <-m.ctx.Done():
 	default:
 		t.Fatal("expected ctrl+c to cancel model context")
+	}
+}
+
+func TestRunProgramCleanExitZeroOnQAndCtrlC(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{name: "quit with q", input: "q"},
+		{name: "quit with ctrl+c", input: "\x03"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp, st, sn, sd := sampleProviders()
+			err := runProgram(
+				context.Background(),
+				Options{
+					Providers: model.Providers{Ports: sp, Tunnels: st, Net: sn, Docker: sd},
+					Version:   "0.1.0",
+				},
+				tea.WithInput(strings.NewReader(tc.input)),
+				tea.WithOutput(io.Discard),
+			)
+			if err != nil {
+				t.Fatalf("expected clean exit (err == nil) on %s, got: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestSafeConfirmationEnterCancelsExplicitDefaultNo(t *testing.T) {
+	sp, st, sn, sd := sampleProviders()
+	m := NewModel(context.Background(), Options{
+		Providers: model.Providers{Ports: sp, Tunnels: st, Net: sn, Docker: sd},
+	})
+	defer m.Cancel()
+	loadAllSnapshots(t, m)
+
+	// Select unprotected node process (cursor 1) and press x.
+	m.Update(keyRunes("2"))
+	m.Update(keyRunes("j"))
+	m.Update(keyRunes("x"))
+	if m.confirm == nil {
+		t.Fatal("expected confirmation prompt")
+	}
+	if !strings.Contains(m.confirm.prompt, "[N/Enter/Esc] cancel") {
+		t.Fatalf("expected explicit default-No prompt, got: %q", m.confirm.prompt)
+	}
+
+	// Pressing Enter MUST safely cancel, NOT kill.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd != nil {
+		t.Fatal("Enter on confirmation must NOT dispatch kill command")
+	}
+	if m.confirm != nil {
+		t.Fatal("Enter must dismiss confirmation prompt")
+	}
+	if len(sp.killCalls) != 0 {
+		t.Fatalf("expected 0 kill calls after pressing Enter, got %d", len(sp.killCalls))
+	}
+	if !strings.Contains(m.notice.text, "canceled") {
+		t.Fatalf("expected cancel notice, got: %+v", m.notice)
+	}
+}
+
+func TestHonestTunnelsPlainHostToggleAndNoStartPrompt(t *testing.T) {
+	sp, st, sn, sd := sampleProviders()
+	m := NewModel(context.Background(), Options{
+		Providers: model.Providers{Ports: sp, Tunnels: st, Net: sn, Docker: sd},
+	})
+	defer m.Cancel()
+	loadAllSnapshots(t, m)
+
+	m.Update(keyRunes("3")) // Tunnels tab
+	// Default hides plain-ssh-box -> only prod-bastion (active) + staging-db (tunnel config) = 2 rows.
+	if rows := m.filteredTunnels(); len(rows) != 2 {
+		t.Fatalf("expected 2 tunnel rows by default (hiding plain host), got %d: %+v", len(rows), rows)
+	}
+
+	// Press 'a' to reveal plain SSH hosts -> now 3 rows.
+	m.Update(keyRunes("a"))
+	if rows := m.filteredTunnels(); len(rows) != 3 {
+		t.Fatalf("expected 3 rows after toggling 'a', got %d", len(rows))
+	}
+
+	// Move cursor to plain-ssh-box (index 2) and press 'x' -> MUST NOT prompt to start.
+	m.Update(keyRunes("j"))
+	m.Update(keyRunes("j"))
+	m.Update(keyRunes("x"))
+	if m.confirm != nil {
+		t.Fatalf("plain SSH host must NOT open start confirmation prompt: %+v", m.confirm)
+	}
+	if m.notice.level != noticeWarn || !strings.Contains(m.notice.text, "plain SSH alias") {
+		t.Fatalf("expected warning notice for plain SSH host, got %+v", m.notice)
+	}
+}
+
+func TestPolish80x24HelpNoticeTabClearDetailDrawerAndContainerLogs(t *testing.T) {
+	sp, st, sn, sd := sampleProviders()
+	sp.snap.Message = "user-owned ports (run with sudo for root sockets)"
+	m := NewModel(context.Background(), Options{
+		Providers: model.Providers{Ports: sp, Tunnels: st, Net: sn, Docker: sd},
+		Version:   "0.1.0",
+	})
+	defer m.Cancel()
+	loadAllSnapshots(t, m)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	// 1. Help overlay fits cleanly inside 80x24 without clipping top border/title.
+	m.Update(keyRunes("?"))
+	helpOut := m.View()
+	if h := lipgloss.Height(helpOut); h > 24 {
+		t.Fatalf("help overlay height at 80x24 = %d, want <= 24\n%s", h, helpOut)
+	}
+	if !strings.Contains(helpOut, "╭") || !strings.Contains(helpOut, "macops — Keyboard Shortcuts") || !strings.Contains(helpOut, "╰") {
+		t.Fatalf("help overlay clipped border or title:\n%s", helpOut)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// 2. Notice banner accounts for "✗ " prefix (stays 1 line <= 80 cols) and auto-clears on tab switch.
+	m.Update(keyRunes("2")) // Ports
+	m.notice = notice{level: noticeError, text: strings.Repeat("x", 120)}
+	banner := m.renderBanner(80)
+	if lipgloss.Width(banner) > 80 || lipgloss.Height(banner) > 1 {
+		t.Fatalf("notice banner overflowed 80 cols: width=%d height=%d banner=%q", lipgloss.Width(banner), lipgloss.Height(banner), banner)
+	}
+	// Switching tabs auto-clears stale notice.
+	m.Update(keyRunes("4")) // Network
+	if m.notice.text != "" {
+		t.Fatalf("expected notice to auto-clear on tab switch, got %+v", m.notice)
+	}
+
+	// 3. Ports tab meta note and Enter detail drawer fit inside 80x24.
+	m.Update(keyRunes("2"))
+	m.Update(keyRunes("j")) // select node (pid 4201)
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !m.showDetail {
+		t.Fatal("expected Enter to open detail drawer")
+	}
+	portsOut := m.View()
+	if h := lipgloss.Height(portsOut); h > 24 {
+		t.Fatalf("ports view with detail drawer exceeded 24 rows: got %d\n%s", h, portsOut)
+	}
+	for _, want := range []string{"ppid=900", "elapsed=01:15", "/Users/dev/web-app", "vite.js"} {
+		if !strings.Contains(portsOut, want) {
+			t.Errorf("detail drawer missing %q:\n%s", want, portsOut)
+		}
+	}
+
+	// 4. Network tab hides mDNS/ARPA by default and toggles with 'a'.
+	m.Update(keyRunes("4"))
+	netDefault := m.View()
+	if strings.Contains(netDefault, "254.169.in-addr.arpa") || !strings.Contains(netDefault, "utun4") {
+		t.Fatalf("unexpected default network view:\n%s", netDefault)
+	}
+	m.Update(keyRunes("a"))
+	if !strings.Contains(m.View(), "254.169.in-addr.arpa") {
+		t.Fatalf("expected 'a' to reveal hidden mDNS/ARPA resolvers")
+	}
+
+	// 5. Containers tab 'l' opens container log preview overlay.
+	m.Update(keyRunes("5")) // cursor 0 is pg-dev container
+	_, cmd := m.Update(keyRunes("l"))
+	if !m.showLogs || cmd == nil {
+		t.Fatalf("expected 'l' on container row to open logs preview and dispatch fetch cmd")
+	}
+	m.Update(cmd())
+	logsOut := m.View()
+	if !strings.Contains(logsOut, "Container Logs") || !strings.Contains(logsOut, "pg-dev") || !strings.Contains(logsOut, "log line") {
+		t.Fatalf("unexpected logs overlay output:\n%s", logsOut)
+	}
+	if h := lipgloss.Height(logsOut); h > 24 {
+		t.Fatalf("logs overlay exceeded 24 rows: got %d", h)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.showLogs {
+		t.Fatal("expected Esc to close logs overlay")
+	}
+
+	// Pressing 'l' on a brew service row shows calm info notice instead of failing.
+	m.Update(keyRunes("j"))
+	m.Update(keyRunes("j")) // cursor 2 is brew postgresql@16
+	m.Update(keyRunes("l"))
+	if m.showLogs {
+		t.Fatal("logs overlay should not open for brew service")
+	}
+	if m.notice.level != noticeInfo || !strings.Contains(m.notice.text, "Docker containers") {
+		t.Fatalf("expected calm notice for brew service log preview, got %+v", m.notice)
 	}
 }
 

@@ -304,6 +304,7 @@ func TestStatusConcurrentAndNonNullJSON(t *testing.T) {
 		`"entries": []`,
 		`"configs": []`,
 		`"active": []`,
+		`"interfaces": []`,
 		`"services": []`,
 		`"env_proxies": []`,
 		`"dns_resolvers": []`,
@@ -697,6 +698,159 @@ func TestValidationEdgeCases(t *testing.T) {
 	}
 	if gotTail != 1000 {
 		t.Fatalf("expected tail clamped to 1000, got %d", gotTail)
+	}
+}
+
+func TestUXFixes_CLIQuickFilterVersionKillHintTunnelsNetAndGrammar(t *testing.T) {
+	p := model.Providers{
+		Ports: &fakePortsProvider{
+			listFn: func(_ context.Context) (model.PortsSnapshot, error) {
+				return model.PortsSnapshot{
+					Status:  model.StatusAvailable,
+					Message: "user-owned ports (run with sudo for root sockets)",
+					Entries: []model.PortEntry{
+						{Port: 3000, Address: "127.0.0.1", PID: 4001, ProcessName: "node", Service: "vite", Project: "web"},
+						{Port: 8080, Address: "127.0.0.1", PID: 4002, ProcessName: "go", Service: "go", Project: "api"},
+					},
+				}, nil
+			},
+		},
+		Tunnels: &fakeTunnelsProvider{
+			listFn: func(_ context.Context) (model.TunnelsSnapshot, error) {
+				return model.TunnelsSnapshot{
+					Status: model.StatusAvailable,
+					Configs: []model.SSHHostConfig{
+						{Alias: "db-tunnel", HostName: "10.0.0.2", Forwards: []model.ForwardSpec{{Type: model.ForwardLocal, BindPort: 5432, TargetHost: "127.0.0.1", TargetPort: 5432}}},
+						{Alias: "plain-box", HostName: "10.0.0.3"},
+					},
+				}, nil
+			},
+		},
+		Net: &fakeNetProvider{
+			inspectFn: func(_ context.Context) (model.NetSnapshot, error) {
+				return model.NetSnapshot{
+					Status: model.StatusAvailable,
+					Interfaces: []model.NetworkInterface{
+						{Name: "en0", Kind: "en", IPv4: []string{"192.168.1.5"}},
+						{Name: "utun4", Kind: "vpn", IPv4: []string{"198.18.0.1"}, IsVPN: true},
+					},
+					Services: []model.NetworkService{{Name: "Wi-Fi"}},
+					DNSResolvers: []model.DNSResolver{
+						{Index: 1, Nameservers: []string{"1.1.1.1"}, Reachable: true},
+						{Index: 2, Domain: "local", Reachable: false},
+						{Index: 3, Domain: "254.169.in-addr.arpa", Reachable: false},
+					},
+					CustomHosts: []model.HostEntry{{IP: "127.0.0.1", Hostnames: []string{"dev.local"}}},
+				}, nil
+			},
+			flushFn: func(_ context.Context, dryRun bool) (model.ActionResult, error) {
+				return model.ActionResult{
+					Action:       "dns-flush",
+					Target:       "macos-dns-cache",
+					DryRun:       dryRun,
+					Succeeded:    true,
+					RequiresSudo: true,
+					Summary:      "dry-run: would flush DNS cache",
+					CommandLine:  []string{"dscacheutil", "-flushcache", "&&", "sudo", "killall", "-HUP", "mDNSResponder"},
+				}, nil
+			},
+		},
+		Docker: &fakeDockerProvider{},
+	}
+
+	app, out, errOut := newTestApp(p)
+
+	// 1. macops version subcommand (text + JSON)
+	if code := app.Run(context.Background(), []string{"version"}); code != 0 || !strings.Contains(out.String(), "macops 1.2.3-test") {
+		t.Fatalf("macops version failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"version", "--json"}); code != 0 || !strings.Contains(out.String(), `"version": "1.2.3-test"`) {
+		t.Fatalf("macops version --json failed: code=%d out=%q", code, out.String())
+	}
+
+	// 2. macops kill <pid> helpful hint
+	out.Reset()
+	errOut.Reset()
+	if code := app.Run(context.Background(), []string{"kill", "1234"}); code != 2 || !strings.Contains(errOut.String(), "macops ports kill 1234") {
+		t.Fatalf("macops kill hint failed: code=%d err=%q", code, errOut.String())
+	}
+
+	// 3. macops ports <port|query> quick filter
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"ports", "8080"}); code != 0 {
+		t.Fatalf("macops ports 8080 failed: code=%d err=%q", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "8080") || strings.Contains(out.String(), "3000") {
+		t.Fatalf("expected only port 8080, got:\n%s", out.String())
+	}
+
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"ports", "vite", "--json"}); code != 0 {
+		t.Fatalf("macops ports vite --json failed: code=%d", code)
+	}
+	var portsSnap model.PortsSnapshot
+	if err := json.Unmarshal(out.Bytes(), &portsSnap); err != nil || len(portsSnap.Entries) != 1 || portsSnap.Entries[0].Port != 3000 {
+		t.Fatalf("expected filtered JSON with port 3000, got: %s (err=%v)", out.String(), err)
+	}
+
+	// 4. Honest tunnels view: hides plain-box by default, reveals with --all
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"tunnels"}); code != 0 {
+		t.Fatalf("macops tunnels failed: code=%d", code)
+	}
+	if !strings.Contains(out.String(), "1 configured tunnel") || !strings.Contains(out.String(), "db-tunnel") || strings.Contains(out.String(), "plain-box") || !strings.Contains(out.String(), "1 plain SSH host without port forwards hidden") {
+		t.Fatalf("unexpected default tunnels output:\n%s", out.String())
+	}
+
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"tunnels", "--all"}); code != 0 {
+		t.Fatalf("macops tunnels --all failed: code=%d", code)
+	}
+	if !strings.Contains(out.String(), "plain-box") || !strings.Contains(out.String(), "Plain SSH Hosts") {
+		t.Fatalf("expected plain-box in tunnels --all output:\n%s", out.String())
+	}
+
+	// 5. Cleaner net view: active interfaces + VPN + filtered DNS + --all
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"net"}); code != 0 {
+		t.Fatalf("macops net failed: code=%d", code)
+	}
+	netOut := out.String()
+	if !strings.Contains(netOut, "Active Interfaces:") || !strings.Contains(netOut, "192.168.1.5") || !strings.Contains(netOut, "utun4") || strings.Contains(netOut, "254.169.in-addr.arpa") || !strings.Contains(netOut, "2 system mDNS/ARPA resolvers hidden") {
+		t.Fatalf("unexpected default net output:\n%s", netOut)
+	}
+
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"net", "--all"}); code != 0 {
+		t.Fatalf("macops net --all failed: code=%d", code)
+	}
+	if !strings.Contains(out.String(), "254.169.in-addr.arpa") {
+		t.Fatalf("expected reverse-ARPA resolver in net --all output:\n%s", out.String())
+	}
+
+	// 6. Valid dns-flush --dry-run copyable command with &&
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"net", "dns-flush", "--dry-run"}); code != 0 {
+		t.Fatalf("macops net dns-flush --dry-run failed: code=%d", code)
+	}
+	if !strings.Contains(out.String(), "dscacheutil -flushcache && sudo killall -HUP mDNSResponder") {
+		t.Fatalf("expected && joined dns-flush command, got:\n%s", out.String())
+	}
+
+	// 7. Singular/plural grammar in status summary ("1 custom host", "1 DNS resolver", "1 configured tunnel")
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"status"}); code != 0 {
+		t.Fatalf("macops status failed: code=%d", code)
+	}
+	statusOut := out.String()
+	for _, want := range []string{"1 configured tunnel", "1 plain SSH host", "1 DNS resolver", "1 custom host", "en0 192.168.1.5", "VPN utun4"} {
+		if !strings.Contains(statusOut, want) {
+			t.Errorf("status output missing %q:\n%s", want, statusOut)
+		}
+	}
+	if strings.Contains(statusOut, "1 custom hosts") {
+		t.Errorf("status output still has plural bug '1 custom hosts':\n%s", statusOut)
 	}
 }
 
