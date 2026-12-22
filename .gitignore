@@ -27,3 +27,6 @@ coverage.html
 .env.*
 *.pem
 *.key
+
+# Parallel development git worktrees
+.worktrees/
