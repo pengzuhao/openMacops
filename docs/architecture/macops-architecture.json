@@ -1,0 +1,183 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "macops System Architecture",
+    "output": "docs/architecture/macops-architecture.html",
+    "quality_profile": "showcase",
+    "locale": "en",
+    "legend": {
+      "mode": "auto",
+      "entries": {
+        "frontend": { "label": "CLI & TUI Interface" },
+        "security": { "label": "Contracts, Safety & Isolation" },
+        "backend": { "label": "Domain Providers (stdlib)" },
+        "external": { "label": "macOS Native Commands" }
+      }
+    }
+  },
+  "components": [
+    {
+      "id": "cli",
+      "type": "frontend",
+      "label": "CLI Dispatcher",
+      "sublabel": "internal/cli · --json · --dry-run",
+      "tag": "stdlib flag",
+      "pos": [212, 44],
+      "size": [250, 66]
+    },
+    {
+      "id": "tui",
+      "type": "frontend",
+      "label": "Bubble Tea TUI",
+      "sublabel": "internal/tui · 5 tabs · confirm",
+      "tag": "Bubble Tea",
+      "pos": [522, 44],
+      "size": [250, 66]
+    },
+    {
+      "id": "model",
+      "type": "security",
+      "label": "model.Providers & Safety",
+      "sublabel": "internal/model · contracts · denylist · redact",
+      "tag": "wired by cmd/macops",
+      "pos": [272, 184],
+      "size": [440, 68]
+    },
+    {
+      "id": "ports",
+      "type": "backend",
+      "label": "Ports Provider",
+      "sublabel": "internal/ports · sockets · safe kill",
+      "pos": [36, 344],
+      "size": [210, 66]
+    },
+    {
+      "id": "tunnels",
+      "type": "backend",
+      "label": "Tunnels Provider",
+      "sublabel": "internal/tunnels · SSH meta",
+      "pos": [270, 344],
+      "size": [210, 66]
+    },
+    {
+      "id": "netinfo",
+      "type": "backend",
+      "label": "Network Provider",
+      "sublabel": "internal/netinfo · proxy & DNS",
+      "pos": [504, 344],
+      "size": [210, 66]
+    },
+    {
+      "id": "docker",
+      "type": "backend",
+      "label": "Docker & Brew",
+      "sublabel": "internal/docker · containers",
+      "pos": [738, 344],
+      "size": [210, 66]
+    },
+    {
+      "id": "execx",
+      "type": "security",
+      "label": "execx.Runner (OSRunner)",
+      "sublabel": "internal/execx · timeout · Setpgid · 4 MiB cap",
+      "tag": "sole os/exec site",
+      "pos": [272, 530],
+      "size": [440, 68]
+    },
+    {
+      "id": "cmd_proc",
+      "type": "external",
+      "label": "Process & Sockets",
+      "sublabel": "lsof · ps · kill",
+      "pos": [36, 710],
+      "size": [210, 64]
+    },
+    {
+      "id": "cmd_ssh",
+      "type": "external",
+      "label": "OpenSSH Client",
+      "sublabel": "ssh (BatchMode=yes)",
+      "pos": [270, 710],
+      "size": [210, 64]
+    },
+    {
+      "id": "cmd_net",
+      "type": "external",
+      "label": "macOS Network CLIs",
+      "sublabel": "scutil · networksetup · dscacheutil",
+      "pos": [504, 710],
+      "size": [210, 64]
+    },
+    {
+      "id": "cmd_runtime",
+      "type": "external",
+      "label": "Container & Brew",
+      "sublabel": "docker · brew",
+      "pos": [738, 710],
+      "size": [210, 64]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Zero-Dependency Domain Providers (Go stdlib only)",
+      "wraps": ["ports", "tunnels", "netinfo", "docker"],
+      "pad": 22
+    },
+    {
+      "kind": "security-group",
+      "label": "Process-Group & Timeout Isolation",
+      "wraps": ["execx"],
+      "pad": 18
+    },
+    {
+      "kind": "region",
+      "label": "macOS Host Native Commands (no sudo by default)",
+      "wraps": ["cmd_proc", "cmd_ssh", "cmd_net", "cmd_runtime"],
+      "pad": 22
+    }
+  ],
+  "connections": [
+    { "id": "cli-model", "from": "cli", "to": "model", "label": "dispatch", "variant": "emphasis", "fromSide": "bottom", "toSide": "top" },
+    { "id": "tui-model", "from": "tui", "to": "model", "label": "async Cmd", "variant": "emphasis", "fromSide": "bottom", "toSide": "top" },
+    { "id": "model-ports", "from": "model", "to": "ports", "label": "PortsProvider", "fromSide": "left", "toSide": "top" },
+    { "id": "model-tunnels", "from": "model", "to": "tunnels", "label": "TunnelsProvider", "fromSide": "bottom", "toSide": "top" },
+    { "id": "model-netinfo", "from": "model", "to": "netinfo", "label": "NetProvider", "fromSide": "bottom", "toSide": "top" },
+    { "id": "model-docker", "from": "model", "to": "docker", "label": "DockerProvider", "fromSide": "right", "toSide": "top" },
+    { "id": "ports-execx", "from": "ports", "to": "execx", "label": "lsof · ps · kill", "fromSide": "bottom", "toSide": "left" },
+    { "id": "tunnels-execx", "from": "tunnels", "to": "execx", "label": "ps · lsof · ssh", "fromSide": "bottom", "toSide": "top" },
+    { "id": "netinfo-execx", "from": "netinfo", "to": "execx", "label": "scutil · dns", "fromSide": "bottom", "toSide": "top" },
+    { "id": "docker-execx", "from": "docker", "to": "execx", "label": "docker · brew", "fromSide": "bottom", "toSide": "right" },
+    { "id": "execx-proc", "from": "execx", "to": "cmd_proc", "label": "argv", "variant": "security", "fromSide": "left", "toSide": "top" },
+    { "id": "execx-ssh", "from": "execx", "to": "cmd_ssh", "label": "argv", "variant": "security", "fromSide": "bottom", "toSide": "top" },
+    { "id": "execx-net", "from": "execx", "to": "cmd_net", "label": "argv", "variant": "security", "fromSide": "bottom", "toSide": "top" },
+    { "id": "execx-runtime", "from": "execx", "to": "cmd_runtime", "label": "argv", "variant": "security", "fromSide": "right", "toSide": "top" }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Dual Interface",
+      "items": [
+        "Single Go binary: Bubble Tea TUI on TTY, deterministic CLI + --json for scripts and AI agents",
+        "cmd/macops/main.go wires OSRunner into all 4 providers behind model.Providers"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Zero-Dependency Providers",
+      "items": [
+        "ports, tunnels, netinfo, and docker use Go stdlib only and degrade independently",
+        "tunnels parses ~/.ssh/config metadata only (zero key reads); netinfo reads /etc/hosts and dials TCP directly"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Safety & Isolation",
+      "items": [
+        "All external binaries run via execx.OSRunner with explicit argv (no sh -c), Setpgid cleanup, and 4 MiB output cap",
+        "model guardrails enforce PID/system denylist, option-injection validation, proxy credential redaction, and --dry-run"
+      ]
+    }
+  ]
+}
