@@ -1,0 +1,83 @@
+# GoReleaser v2 configuration for macops (macOS-only single-binary CLI + TUI)
+version: 2
+
+project_name: macops
+
+before:
+  hooks:
+    - go mod tidy
+    - go vet ./...
+
+builds:
+  - id: macops
+    main: ./cmd/macops
+    binary: macops
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+    goarch:
+      - arm64
+      - amd64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: macops
+    ids:
+      - macops
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "^ci:"
+      - "Merge pull request"
+      - "Merge branch"
+
+# Homebrew Cask distribution targeting penghao/homebrew-tap (GoReleaser v2.10+ standard).
+# Requires the HOMEBREW_TAP_GITHUB_TOKEN repository secret (fine-grained PAT with
+# contents:write on penghao/homebrew-tap). If unset, tap upload is skipped gracefully.
+homebrew_casks:
+  - name: macops
+    ids:
+      - macops
+    binaries:
+      - macops
+    homepage: https://github.com/penghao/macops
+    description: Single-binary macOS DevOps and developer local status hub (CLI + TUI)
+    license: MIT
+    repository:
+      owner: penghao
+      name: homebrew-tap
+      branch: main
+      token: '{{ index .Env "HOMEBREW_TAP_GITHUB_TOKEN" }}'
+    directory: Casks
+    commit_author:
+      name: github-actions[bot]
+      email: 41898282+github-actions[bot]@users.noreply.github.com
+    commit_msg_template: "Brew cask update for {{ .ProjectName }} version {{ .Tag }}"
+    skip_upload: '{{ if eq (index .Env "HOMEBREW_TAP_GITHUB_TOKEN") "" }}true{{ else }}auto{{ end }}'
+    caveats: |
+      Optional short alias (mops -> macops):
+        ln -sf "$(brew --prefix)/bin/macops" "$(brew --prefix)/bin/mops"
