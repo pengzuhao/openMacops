@@ -1,0 +1,29 @@
+# Binaries
+/macops
+/mops
+/bin/
+/dist/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Go test / coverage / build artifacts
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# OS & editor junk
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Local env / secrets (never commit)
+.env
+.env.*
+*.pem
+*.key
