@@ -135,7 +135,10 @@ func NewProviderWithOptions(runner execx.Runner, opts ...Option) *Provider {
 	return p
 }
 
-var _ model.DockerProvider = (*Provider)(nil)
+var (
+	_ model.DockerProvider       = (*Provider)(nil)
+	_ model.ContainerLogStreamer = (*Provider)(nil)
+)
 
 type dockerResult struct {
 	runtime    string
@@ -356,13 +359,14 @@ func (p *Provider) inspectBrewFast(ctx context.Context, brewPath string) ([]mode
 	launchMap := parseLaunchctlList(lctlRes.Stdout)
 
 	type svcRecord struct {
-		name            string
-		optFile         string
-		optDirMatched   bool
-		agentFile       string
-		daemonFile      string
-		launchEntry     launchctlEntry
-		hasLaunchEntry  bool
+		name           string
+		optFile        string
+		optDirMatched  bool
+		agentFile      string
+		daemonFile     string
+		daemonLabel    string
+		launchEntry    launchctlEntry
+		hasLaunchEntry bool
 	}
 	records := make(map[string]*svcRecord)
 	getRec := func(name string) *svcRecord {
@@ -423,7 +427,9 @@ func (p *Provider) inspectBrewFast(ctx context.Context, brewPath string) ([]mode
 				continue
 			}
 			if svcName, ok := parseBrewPlistServiceName(e.Name()); ok {
-				getRec(svcName).daemonFile = filepath.Join(daemonsDir, e.Name())
+				rec := getRec(svcName)
+				rec.daemonFile = filepath.Join(daemonsDir, e.Name())
+				rec.daemonLabel = strings.TrimSuffix(strings.TrimSpace(e.Name()), ".plist")
 			}
 		}
 	}
@@ -477,8 +483,33 @@ func (p *Provider) inspectBrewFast(ctx context.Context, brewPath string) ([]mode
 				svc.Status = "stopped"
 			}
 		case rec.daemonFile != "":
-			// Root LaunchDaemon plists are managed in the system domain and not listed by non-root `launchctl list`.
-			svc.Status = "started"
+			// Root LaunchDaemon plists are managed in the system domain; inspect real state via `launchctl print system/<label>`.
+			label := rec.daemonLabel
+			if label == "" {
+				label = strings.TrimSuffix(filepath.Base(rec.daemonFile), ".plist")
+			}
+			printRes, printErr := p.runner.Run(ctx, execx.Command{
+				Name: "launchctl",
+				Args: []string{"print", "system/" + label},
+			})
+			if printErr != nil {
+				if errors.Is(printErr, execx.ErrCanceled) || errors.Is(printErr, context.Canceled) ||
+					errors.Is(printErr, execx.ErrTimeout) || errors.Is(printErr, context.DeadlineExceeded) {
+					return nil, true, printErr
+				}
+				svc.Status = "stopped"
+			} else {
+				info := parseLaunchctlPrint(printRes.Stdout)
+				switch {
+				case info.State == "running" || info.PID > 0:
+					svc.Status = "started"
+					svc.PID = info.PID
+				case info.HasLastExit && info.LastExitCode != 0:
+					svc.Status = "error"
+				default:
+					svc.Status = "stopped"
+				}
+			}
 		case rec.agentFile != "":
 			svc.Status = "stopped"
 		default:
@@ -583,6 +614,58 @@ func (p *Provider) ContainerLogs(ctx context.Context, opts model.ContainerLogsOp
 	}
 
 	return combineLogStreams(res.Stdout, res.Stderr), nil
+}
+
+// StreamContainerLogs runs `docker logs -f --tail <N> <target>` and streams each emitted line
+// to onLine until ctx is canceled or the container log stream ends.
+func (p *Provider) StreamContainerLogs(ctx context.Context, opts model.ContainerLogsOptions, onLine func(line string)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	target := strings.TrimSpace(opts.Target)
+	if err := model.ValidateArgToken(target); err != nil {
+		return fmt.Errorf("invalid container target: %w", err)
+	}
+
+	tail := clampLogsTail(opts.Tail)
+
+	if _, err := p.runner.LookPath("docker"); err != nil {
+		return fmt.Errorf("%w: docker CLI not installed", model.ErrNotAvailable)
+	}
+
+	sr, ok := p.runner.(execx.StreamRunner)
+	if !ok {
+		logs, err := p.ContainerLogs(ctx, opts)
+		if err != nil {
+			return err
+		}
+		if onLine != nil {
+			trimmed := strings.TrimRight(logs, "\n")
+			if trimmed != "" {
+				for _, line := range strings.Split(trimmed, "\n") {
+					onLine(strings.TrimSuffix(line, "\r"))
+				}
+			}
+		}
+		return nil
+	}
+
+	err := sr.Stream(ctx, execx.Command{
+		Name: "docker",
+		Args: []string{"logs", "-f", "--tail", strconv.Itoa(tail), target},
+	}, onLine)
+	if err != nil {
+		if errors.Is(err, execx.ErrCanceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return context.Canceled
+		}
+		var execErr *execx.ExecError
+		stderr := ""
+		if errors.As(err, &execErr) {
+			stderr = execErr.Stderr
+		}
+		return classifyDockerActionError(err, stderr, target)
+	}
+	return nil
 }
 
 // BrewServiceAction runs `brew services start|stop|restart <name>` or returns a preview when dryRun is true.

@@ -4,12 +4,16 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"runtime"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/penghao/macops/internal/execx"
 	"github.com/penghao/macops/internal/model"
 )
 
@@ -17,12 +21,14 @@ import (
 
 type stubPorts struct {
 	snap       model.PortsSnapshot
+	listCount  atomic.Int32
 	killCalls  []model.KillOptions
 	killResult model.ActionResult
 	killErr    error
 }
 
 func (s *stubPorts) List(_ context.Context) (model.PortsSnapshot, error) {
+	s.listCount.Add(1)
 	return s.snap, nil
 }
 
@@ -68,13 +74,17 @@ func (s *stubTunnels) Stop(_ context.Context, opts model.StopTunnelOptions) (mod
 type stubNet struct {
 	snap       model.NetSnapshot
 	flushCalls []bool
+	checkFn    func(ctx context.Context, host string, port int) (model.ConnectivityCheck, error)
 }
 
 func (s *stubNet) Inspect(_ context.Context) (model.NetSnapshot, error) {
 	return s.snap, nil
 }
 
-func (s *stubNet) CheckPort(_ context.Context, host string, port int) (model.ConnectivityCheck, error) {
+func (s *stubNet) CheckPort(ctx context.Context, host string, port int) (model.ConnectivityCheck, error) {
+	if s.checkFn != nil {
+		return s.checkFn(ctx, host, port)
+	}
 	return model.ConnectivityCheck{Target: fmt.Sprintf("%s:%d", host, port), Reachable: true, LatencyMs: 3}, nil
 }
 
@@ -93,6 +103,7 @@ func (s *stubNet) FlushDNS(_ context.Context, dryRun bool) (model.ActionResult, 
 
 type stubDocker struct {
 	snap           model.DockerSnapshot
+	streamFn       func(ctx context.Context, opts model.ContainerLogsOptions, onLine func(string)) error
 	containerCalls []struct {
 		target string
 		action model.ServiceAction
@@ -120,6 +131,15 @@ func (s *stubDocker) ContainerAction(_ context.Context, target string, action mo
 
 func (s *stubDocker) ContainerLogs(_ context.Context, _ model.ContainerLogsOptions) (string, error) {
 	return "log line\n", nil
+}
+
+func (s *stubDocker) StreamContainerLogs(ctx context.Context, opts model.ContainerLogsOptions, onLine func(string)) error {
+	if s.streamFn != nil {
+		return s.streamFn(ctx, opts, onLine)
+	}
+	onLine("stream line 1")
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 func (s *stubDocker) BrewServiceAction(_ context.Context, name string, action model.ServiceAction, dryRun bool) (model.ActionResult, error) {
@@ -714,6 +734,359 @@ func TestPolish80x24HelpNoticeTabClearDetailDrawerAndContainerLogs(t *testing.T)
 	}
 	if m.notice.level != noticeInfo || !strings.Contains(m.notice.text, "Docker containers") {
 		t.Fatalf("expected calm notice for brew service log preview, got %+v", m.notice)
+	}
+}
+
+func TestTUIAutoRefreshTickerPauseResumeAndModalSafety(t *testing.T) {
+	sp, st, sn, sd := sampleProviders()
+	m := NewModel(context.Background(), Options{
+		Providers:       model.Providers{Ports: sp, Tunnels: st, Net: sn, Docker: sd},
+		Runner:          execx.NewMockRunner(),
+		Version:         "0.1.0",
+		RefreshInterval: 3 * time.Second,
+	})
+	defer m.Cancel()
+	loadAllSnapshots(t, m)
+
+	// Header shows active 3s auto-refresh indicator.
+	if !strings.Contains(m.View(), "[auto 3s]") {
+		t.Fatalf("expected [auto 3s] in header, got:\n%s", m.View())
+	}
+
+	// Simulate auto-refresh tick when idle -> refreshes all domains silently and reschedules.
+	before := sp.listCount.Load()
+	m.notice = notice{level: noticeInfo, text: "keep my notice"}
+	_, tickCmd := m.Update(autoRefreshTickMsg{seq: m.tickSeq, at: time.Now()})
+	if tickCmd == nil {
+		t.Fatal("expected auto-refresh tick to return batch cmd")
+	}
+	if m.notice.text != "keep my notice" {
+		t.Fatalf("background auto-refresh must not overwrite notice, got %+v", m.notice)
+	}
+	// Run the ports fetch from the refresh batch (do not invoke tea.Tick).
+	m.Update(m.fetchPortsCmd()())
+	if sp.listCount.Load() <= before {
+		t.Fatalf("expected auto-refresh to query PortsProvider")
+	}
+	// Clear remaining loading flags so next checks test modal guards.
+	m.loadingPorts, m.loadingTunnels, m.loadingNet, m.loadingDocker = false, false, false, false
+
+	// Modal guards: confirm, logs, help, filter, netCheck MUST skip background refresh while rescheduling.
+	m.confirm = &pendingConfirm{kind: confirmDNSFlush, prompt: "flush?"}
+	_, cmdConfirm := m.Update(autoRefreshTickMsg{seq: m.tickSeq, at: time.Now()})
+	if cmdConfirm == nil || m.isLoading() {
+		t.Fatalf("expected confirm modal to skip refresh while rescheduling tick (loading=%v cmd=%v)", m.isLoading(), cmdConfirm != nil)
+	}
+	m.confirm = nil
+
+	m.showLogs = true
+	_, cmdLogs := m.Update(autoRefreshTickMsg{seq: m.tickSeq, at: time.Now()})
+	if cmdLogs == nil || m.isLoading() {
+		t.Fatalf("expected logs overlay to skip refresh while rescheduling tick")
+	}
+	m.showLogs = false
+
+	m.showNetCheck = true
+	_, cmdNet := m.Update(autoRefreshTickMsg{seq: m.tickSeq, at: time.Now()})
+	if cmdNet == nil || m.isLoading() {
+		t.Fatalf("expected net-check overlay to skip refresh while rescheduling tick")
+	}
+	m.showNetCheck = false
+
+	// Press 'p' to pause auto-refresh.
+	prevSeq := m.tickSeq
+	_, pauseCmd := m.Update(keyRunes("p"))
+	if !m.autoRefreshPaused || pauseCmd != nil {
+		t.Fatalf("expected auto-refresh paused with nil cmd, paused=%v cmd=%v", m.autoRefreshPaused, pauseCmd != nil)
+	}
+	if !strings.Contains(m.View(), "[PAUSED]") {
+		t.Fatalf("expected [PAUSED] in header when paused, got:\n%s", m.View())
+	}
+	// Stale tick arriving while paused must be ignored.
+	_, ignored := m.Update(autoRefreshTickMsg{seq: prevSeq, at: time.Now()})
+	if ignored != nil || m.isLoading() {
+		t.Fatalf("paused ticker must ignore stale ticks")
+	}
+
+	// Press 'p' again to resume auto-refresh.
+	_, resumeCmd := m.Update(keyRunes("p"))
+	if m.autoRefreshPaused || resumeCmd == nil {
+		t.Fatalf("expected auto-refresh resumed with tick cmd, paused=%v cmd=%v", m.autoRefreshPaused, resumeCmd != nil)
+	}
+	if !strings.Contains(m.View(), "[auto 3s]") {
+		t.Fatalf("expected [auto 3s] after resume, got:\n%s", m.View())
+	}
+}
+
+func TestTUIPortsProtoColumnTCPAndUDP(t *testing.T) {
+	sp, st, sn, sd := sampleProviders()
+	sp.snap.Entries = []model.PortEntry{
+		{Protocol: "tcp", Address: "127.0.0.1", Port: 3000, PID: 4201, ProcessName: "node", Service: "vite", Project: "web"},
+		{Protocol: "udp", Address: "*", Port: 5353, PID: 700, ProcessName: "mDNSResponder", Protected: true},
+	}
+
+	m := NewModel(context.Background(), Options{
+		Providers: model.Providers{Ports: sp, Tunnels: st, Net: sn, Docker: sd},
+		Runner:    execx.NewMockRunner(),
+	})
+	defer m.Cancel()
+	loadAllSnapshots(t, m)
+
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.Update(keyRunes("2")) // Ports tab
+	view := m.View()
+	for _, want := range []string{"PROTO", "TCP", "UDP", "3000", "5353"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("Ports view missing %q:\n%s", want, view)
+		}
+	}
+	if h := lipgloss.Height(view); h > 24 {
+		t.Fatalf("Ports view at 80x24 exceeded 24 rows: %d", h)
+	}
+
+	// Filter by "udp" matches only the UDP entry.
+	m.Update(keyRunes("/"))
+	for _, ch := range "udp" {
+		m.Update(keyRunes(string(ch)))
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	filtered := m.filteredPorts()
+	if len(filtered) != 1 || filtered[0].Protocol != "udp" || filtered[0].Port != 5353 {
+		t.Fatalf("expected only UDP port 5353, got %+v", filtered)
+	}
+}
+
+func TestTUILiveDockerLogsFollowLifecycleAndCancellation(t *testing.T) {
+	sp, st, sn, sd := sampleProviders()
+	streamCanceled := make(chan struct{}, 2)
+	streamDone := make(chan struct{}, 2)
+
+	sd.streamFn = func(ctx context.Context, opts model.ContainerLogsOptions, onLine func(string)) error {
+		onLine("line-1 from " + opts.Target)
+		onLine("line-2 live")
+		<-ctx.Done()
+		streamCanceled <- struct{}{}
+		streamDone <- struct{}{}
+		return ctx.Err()
+	}
+
+	m := NewModel(context.Background(), Options{
+		Providers: model.Providers{Ports: sp, Tunnels: st, Net: sn, Docker: sd},
+		Runner:    execx.NewMockRunner(),
+	})
+	defer m.Cancel()
+	loadAllSnapshots(t, m)
+
+	beforeGoroutines := runtime.NumGoroutine()
+	m.Update(keyRunes("5")) // Containers tab, cursor 0 = pg-dev
+
+	// Press 'f' to start live follow mode directly.
+	_, cmd := m.Update(keyRunes("f"))
+	if !m.showLogs || !m.logsFollowing || cmd == nil {
+		t.Fatalf("expected 'f' to open live logs follow mode (showLogs=%v following=%v cmd=%v)", m.showLogs, m.logsFollowing, cmd != nil)
+	}
+
+	// Consume streamed chunk(s).
+	for len(m.logsLines) < 2 && cmd != nil {
+		msg := cmd()
+		_, cmd = m.Update(msg)
+	}
+	if len(m.logsLines) != 2 || m.logsLines[0] != "line-1 from pg-dev" || m.logsLines[1] != "line-2 live" {
+		t.Fatalf("unexpected streamed logsLines: %v", m.logsLines)
+	}
+	view := m.View()
+	if !strings.Contains(view, "● LIVE") || !strings.Contains(view, "(follow -f)") {
+		t.Fatalf("expected live follow indicators in logs overlay:\n%s", view)
+	}
+
+	// Press 'f' inside logs overlay to stop following while keeping lines visible.
+	_, stopCmd := m.Update(keyRunes("f"))
+	if m.logsFollowing || !m.showLogs || stopCmd != nil {
+		t.Fatalf("expected 'f' to stop follow while keeping overlay open")
+	}
+	select {
+	case <-streamCanceled:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected stream context to be canceled on 'f'")
+	}
+	select {
+	case <-streamDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected streaming goroutine to exit cleanly")
+	}
+	if len(m.logsLines) != 2 {
+		t.Fatalf("expected captured lines preserved after pausing follow, got %v", m.logsLines)
+	}
+
+	// Re-start follow with 'f', then close with Esc and verify cancellation + zero goroutine leak.
+	_, cmd2 := m.Update(keyRunes("f"))
+	if !m.logsFollowing || cmd2 == nil {
+		t.Fatal("expected 'f' to restart live follow")
+	}
+	msg2 := cmd2()
+	m.Update(msg2)
+
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.showLogs || m.logsFollowing {
+		t.Fatal("expected Esc to close logs overlay and stop follow")
+	}
+	select {
+	case <-streamDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected second stream goroutine to exit on Esc")
+	}
+	time.Sleep(20 * time.Millisecond)
+	if after := runtime.NumGoroutine(); after > beforeGoroutines+4 {
+		t.Fatalf("possible goroutine leak after closing live logs: before=%d after=%d", beforeGoroutines, after)
+	}
+}
+
+func TestTUIQuickActionsOpenCopyAndInlineNetCheck(t *testing.T) {
+	sp, st, sn, sd := sampleProviders()
+	mockRunner := execx.NewMockRunner()
+	mockRunner.StubPrefix("open", nil, execx.Result{ExitCode: 0}, nil)
+	mockRunner.StubPrefix("pbcopy", nil, execx.Result{ExitCode: 0}, nil)
+
+	var checkedTargets []string
+	sn.checkFn = func(_ context.Context, host string, port int) (model.ConnectivityCheck, error) {
+		target := fmt.Sprintf("%s:%d", host, port)
+		checkedTargets = append(checkedTargets, target)
+		if port == 9999 {
+			return model.ConnectivityCheck{Target: target, Reachable: false, LatencyMs: 1, Error: "connection refused"}, nil
+		}
+		return model.ConnectivityCheck{Target: target, Reachable: true, LatencyMs: 5}, nil
+	}
+
+	m := NewModel(context.Background(), Options{
+		Providers: model.Providers{Ports: sp, Tunnels: st, Net: sn, Docker: sd},
+		Runner:    mockRunner,
+	})
+	defer m.Cancel()
+	loadAllSnapshots(t, m)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	// 1. 'o' on Ports tab (cursor=1 -> port 3000) runs `open http://localhost:3000`.
+	m.Update(keyRunes("2"))
+	m.Update(keyRunes("j"))
+	_, cmd := m.Update(keyRunes("o"))
+	if cmd == nil {
+		t.Fatal("expected 'o' on Ports tab to return async open cmd")
+	}
+	m.Update(cmd())
+	if !strings.Contains(m.notice.text, "http://localhost:3000") {
+		t.Fatalf("expected open toast, got %+v", m.notice)
+	}
+
+	// 2. 'c' on Ports tab runs `pbcopy` with http://localhost:3000 on stdin.
+	_, cmd = m.Update(keyRunes("c"))
+	if cmd == nil {
+		t.Fatal("expected 'c' on Ports tab to return pbcopy cmd")
+	}
+	m.Update(cmd())
+	if !strings.Contains(m.notice.text, "Copied http://localhost:3000") {
+		t.Fatalf("expected copy toast on Ports, got %+v", m.notice)
+	}
+
+	// 3. 'o' and 'c' on Tunnels tab (cursor=0 -> active prod-bastion, local bind port 15432).
+	m.Update(keyRunes("3"))
+	_, cmd = m.Update(keyRunes("o"))
+	if cmd == nil {
+		t.Fatal("expected 'o' on Tunnels tab to return open cmd")
+	}
+	m.Update(cmd())
+	_, cmd = m.Update(keyRunes("c"))
+	if cmd == nil {
+		t.Fatal("expected 'c' on Tunnels tab to return pbcopy cmd")
+	}
+	m.Update(cmd())
+
+	// 4. 'c' on Network tab copies sudo DNS flush command.
+	m.Update(keyRunes("4"))
+	_, cmd = m.Update(keyRunes("c"))
+	if cmd == nil {
+		t.Fatal("expected 'c' on Network tab to return pbcopy cmd")
+	}
+	m.Update(cmd())
+	if !strings.Contains(m.notice.text, "sudo killall -HUP mDNSResponder") {
+		t.Fatalf("expected DNS flush copy toast, got %+v", m.notice)
+	}
+
+	// 5. 'c' on Containers tab copies container name (pg-dev) and brew service name (postgresql@16).
+	m.Update(keyRunes("5"))
+	_, cmd = m.Update(keyRunes("c"))
+	m.Update(cmd())
+	m.Update(keyRunes("j"))
+	m.Update(keyRunes("j")) // brew postgresql@16
+	_, cmd = m.Update(keyRunes("c"))
+	m.Update(cmd())
+
+	// Verify exact MockRunner calls for `open` and `pbcopy`.
+	calls := mockRunner.Calls()
+	if len(calls) != 7 {
+		t.Fatalf("expected 7 execx calls (2 open + 5 pbcopy), got %d: %+v", len(calls), calls)
+	}
+	if calls[0].Name != "open" || !slices.Equal(calls[0].Args, []string{"http://localhost:3000"}) {
+		t.Errorf("call[0] = %+v, want open http://localhost:3000", calls[0])
+	}
+	if calls[1].Name != "pbcopy" || string(calls[1].Stdin) != "http://localhost:3000" {
+		t.Errorf("call[1] = %+v, want pbcopy http://localhost:3000", calls[1])
+	}
+	if calls[2].Name != "open" || !slices.Equal(calls[2].Args, []string{"http://localhost:15432"}) {
+		t.Errorf("call[2] = %+v, want open http://localhost:15432", calls[2])
+	}
+	if calls[3].Name != "pbcopy" || string(calls[3].Stdin) != "http://localhost:15432" {
+		t.Errorf("call[3] = %+v, want pbcopy http://localhost:15432", calls[3])
+	}
+	if calls[4].Name != "pbcopy" || string(calls[4].Stdin) != dnsFlushClipboardCmd {
+		t.Errorf("call[4] = %+v, want pbcopy %q", calls[4], dnsFlushClipboardCmd)
+	}
+	if calls[5].Name != "pbcopy" || string(calls[5].Stdin) != "pg-dev" {
+		t.Errorf("call[5] = %+v, want pbcopy pg-dev", calls[5])
+	}
+	if calls[6].Name != "pbcopy" || string(calls[6].Stdin) != "postgresql@16" {
+		t.Errorf("call[6] = %+v, want pbcopy postgresql@16", calls[6])
+	}
+
+	// 6. 'n' opens inline Net Check, probes reachable & unreachable targets, fits in 80x24, closes on Esc.
+	m.Update(keyRunes("2")) // Ports tab cursor=1 -> port 3000
+	m.Update(keyRunes("n"))
+	if !m.showNetCheck || m.netCheckInput != "127.0.0.1:3000" {
+		t.Fatalf("expected inline net check pre-filled with 127.0.0.1:3000, show=%v input=%q", m.showNetCheck, m.netCheckInput)
+	}
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("expected Enter in net check to dispatch CheckPort cmd")
+	}
+	m.Update(cmd())
+
+	// Edit input to an unreachable port 127.0.0.1:9999 and probe again.
+	m.netCheckInput = "127.0.0.1:9999"
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(cmd())
+
+	netCheckView := m.View()
+	if h := lipgloss.Height(netCheckView); h > 24 {
+		t.Fatalf("net check overlay at 80x24 exceeded 24 rows: %d", h)
+	}
+	for _, want := range []string{"Inline Net Check", "[REACHABLE]", "127.0.0.1:3000", "[UNREACHABLE]", "127.0.0.1:9999"} {
+		if !strings.Contains(netCheckView, want) {
+			t.Errorf("net check view missing %q:\n%s", want, netCheckView)
+		}
+	}
+	if !slices.Equal(checkedTargets, []string{"127.0.0.1:3000", "127.0.0.1:9999"}) {
+		t.Fatalf("checkedTargets = %v, want [127.0.0.1:3000 127.0.0.1:9999]", checkedTargets)
+	}
+
+	// Invalid input shows validation error without invoking CheckPort.
+	m.netCheckInput = "bad-target"
+	_, badCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if badCmd != nil || m.netCheckErr == "" {
+		t.Fatalf("expected validation error for bad-target, cmd=%v err=%q", badCmd != nil, m.netCheckErr)
+	}
+
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.showNetCheck {
+		t.Fatal("expected Esc to close inline net check")
 	}
 }
 

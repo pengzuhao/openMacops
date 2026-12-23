@@ -188,8 +188,8 @@ func filterPortEntries(entries []model.PortEntry, query string) []model.PortEntr
 	}
 	lower := strings.ToLower(q)
 	for _, e := range entries {
-		hay := strings.ToLower(fmt.Sprintf("%d %s %d %s %s %s %s %s %s",
-			e.Port, e.Address, e.PID, e.ProcessName, e.Service, e.Project, e.GitRepo, e.User, e.CommandLine))
+		hay := strings.ToLower(fmt.Sprintf("%d %s %s %d %s %s %s %s %s %s",
+			e.Port, e.Protocol, e.Address, e.PID, e.ProcessName, e.Service, e.Project, e.GitRepo, e.User, e.CommandLine))
 		if strings.Contains(hay, lower) {
 			out = append(out, e)
 		}

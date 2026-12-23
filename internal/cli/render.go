@@ -128,16 +128,20 @@ func renderPortsSnapshot(w io.Writer, s model.PortsSnapshot, filterQuery string)
 	}
 	if len(s.Entries) == 0 {
 		if q != "" {
-			fmt.Fprintf(w, "No listening TCP ports matching %q.\n", q)
+			fmt.Fprintf(w, "No listening ports matching %q.\n", q)
 		} else {
-			fmt.Fprintln(w, "No listening TCP ports found.")
+			fmt.Fprintln(w, "No listening ports found.")
 		}
 		return
 	}
 	fmt.Fprintln(w)
 	tw := newTabWriter(w)
-	fmt.Fprintln(tw, "PORT\tADDR\tPID\tPROCESS\tSERVICE\tPROJECT\tUSER\tFLAGS")
+	fmt.Fprintln(tw, "PORT\tPROTO\tADDR\tPID\tPROCESS\tSERVICE\tPROJECT\tUSER\tFLAGS")
 	for _, e := range s.Entries {
+		proto := strings.ToUpper(strings.TrimSpace(e.Protocol))
+		if proto == "" {
+			proto = "TCP"
+		}
 		project := e.GitRepo
 		if project == "" {
 			project = e.Project
@@ -150,8 +154,8 @@ func renderPortsSnapshot(w io.Writer, s model.PortsSnapshot, filterQuery string)
 		if e.Protected {
 			flags = "PROTECTED"
 		}
-		fmt.Fprintf(tw, "%d\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n",
-			e.Port, fallbackDash(e.Address), e.PID, fallbackDash(e.ProcessName),
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n",
+			e.Port, proto, fallbackDash(e.Address), e.PID, fallbackDash(e.ProcessName),
 			svc, project, fallbackDash(e.User), flags)
 	}
 	_ = tw.Flush()

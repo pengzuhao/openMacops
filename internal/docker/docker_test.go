@@ -1049,3 +1049,164 @@ func TestInspectBrewFastPlistAndLaunchctl(t *testing.T) {
 		t.Fatalf("BrewServices mismatch:\n got: %+v\nwant: %+v", snap.BrewServices, want)
 	}
 }
+
+func TestInspectBrewFastLaunchDaemonsCheckRealSystemState(t *testing.T) {
+	prefix := t.TempDir()
+	home := t.TempDir()
+	daemonsDir := t.TempDir()
+
+	// Create opt directory so fast path activates.
+	if err := os.MkdirAll(filepath.Join(prefix, "opt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create four /Library/LaunchDaemons plists representing all real states.
+	for _, plist := range []string{
+		"homebrew.mxcl.nginx.plist",
+		"homebrew.mxcl.dnsmasq.plist",
+		"homebrew.mxcl.unbound.plist",
+		"homebrew.mxcl.caddy.plist",
+	} {
+		if err := os.WriteFile(filepath.Join(daemonsDir, plist), []byte("<plist/>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mock := execx.NewMockRunner()
+	mock.StubPath("brew", filepath.Join(prefix, "bin", "brew"), nil)
+	mock.Stub("launchctl", []string{"list"}, execx.Result{Stdout: "PID\tStatus\tLabel\n"}, nil)
+
+	// 1. nginx: actively running in system domain with PID 9001 (nested block has misleading keys to test depth parsing).
+	mock.Stub("launchctl", []string{"print", "system/homebrew.mxcl.nginx"}, execx.Result{
+		Stdout: `system/homebrew.mxcl.nginx = {
+	active count = 1
+	type = LaunchDaemon
+	state = running
+	environment = {
+		state => stopped
+		pid => 99999
+	}
+	pid = 9001
+	last exit code = 0
+}
+`,
+	}, nil)
+
+	// 2. dnsmasq: plist exists on disk, NOT loaded in system domain -> must be "stopped", NOT "started"!
+	mock.Stub("launchctl", []string{"print", "system/homebrew.mxcl.dnsmasq"},
+		execx.Result{ExitCode: 113, Stderr: `Could not find service "homebrew.mxcl.dnsmasq" in domain for system`},
+		&execx.ExecError{Name: "launchctl", ExitCode: 113, Err: errors.New("exit status 113")})
+
+	// 3. unbound: loaded in system domain, state = waiting, last exit code = 0 -> "stopped".
+	mock.Stub("launchctl", []string{"print", "system/homebrew.mxcl.unbound"}, execx.Result{
+		Stdout: `system/homebrew.mxcl.unbound = {
+	active count = 0
+	state = waiting
+	last exit code = 0
+}
+`,
+	}, nil)
+
+	// 4. caddy: loaded in system domain, not running, last exit code = 78 -> "error".
+	mock.Stub("launchctl", []string{"print", "system/homebrew.mxcl.caddy"}, execx.Result{
+		Stdout: `system/homebrew.mxcl.caddy = {
+	active count = 0
+	state = not running
+	last exit code = 78
+}
+`,
+	}, nil)
+
+	p := NewProviderWithOptions(
+		mock,
+		WithEnvLookup(func(k string) string {
+			if k == "HOMEBREW_PREFIX" {
+				return prefix
+			}
+			return ""
+		}),
+		WithHomeDir(home),
+		WithPathExists(func(path string) bool {
+			_, err := os.Stat(path)
+			return err == nil
+		}),
+		WithReadDir(func(path string) ([]os.DirEntry, error) {
+			if path == "/Library/LaunchDaemons" {
+				return os.ReadDir(daemonsDir)
+			}
+			return os.ReadDir(path)
+		}),
+		WithCurrentUser(func() string { return "alice" }),
+	)
+
+	snap, err := p.List(context.Background())
+	if err != nil {
+		t.Fatalf("List() unexpected error: %v", err)
+	}
+	if snap.BrewStatus != model.StatusAvailable {
+		t.Fatalf("BrewStatus = %q, want available", snap.BrewStatus)
+	}
+
+	want := []model.BrewService{
+		{Name: "caddy", Status: "error", User: "root", File: "/Library/LaunchDaemons/homebrew.mxcl.caddy.plist", PID: 0},
+		{Name: "dnsmasq", Status: "stopped", User: "root", File: "/Library/LaunchDaemons/homebrew.mxcl.dnsmasq.plist", PID: 0},
+		{Name: "nginx", Status: "started", User: "root", File: "/Library/LaunchDaemons/homebrew.mxcl.nginx.plist", PID: 9001},
+		{Name: "unbound", Status: "stopped", User: "root", File: "/Library/LaunchDaemons/homebrew.mxcl.unbound.plist", PID: 0},
+	}
+	if !slices.Equal(snap.BrewServices, want) {
+		t.Fatalf("BrewServices mismatch:\n got: %+v\nwant: %+v", snap.BrewServices, want)
+	}
+}
+
+func TestStreamContainerLogs(t *testing.T) {
+	t.Run("streams lines and stops cleanly on context cancel", func(t *testing.T) {
+		mock := execx.NewMockRunner()
+		mock.StubPath("docker", "/usr/local/bin/docker", nil)
+		mock.HandleStream("docker", func(ctx context.Context, cmd execx.Command, onLine func(string)) error {
+			if !slices.Equal(cmd.Args, []string{"logs", "-f", "--tail", "50", "api"}) {
+				t.Errorf("unexpected stream args: %v", cmd.Args)
+			}
+			onLine("booting")
+			onLine("ready")
+			<-ctx.Done()
+			return &execx.ExecError{Name: "docker", ExitCode: -1, Err: execx.ErrCanceled}
+		})
+
+		p := NewProviderWithOptions(mock, isolatedOptions(nil, "/Users/dev", nil, nil)...)
+		ctx, cancel := context.WithCancel(context.Background())
+		var got []string
+		err := p.StreamContainerLogs(ctx, model.ContainerLogsOptions{Target: "api", Tail: 50}, func(line string) {
+			got = append(got, line)
+			if len(got) == 2 {
+				cancel()
+			}
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if !slices.Equal(got, []string{"booting", "ready"}) {
+			t.Fatalf("streamed lines = %v, want [booting ready]", got)
+		}
+	})
+
+	t.Run("rejects option injection and classifies not found", func(t *testing.T) {
+		mock := execx.NewMockRunner()
+		p := NewProviderWithOptions(mock, isolatedOptions(nil, "/Users/dev", nil, nil)...)
+		if err := p.StreamContainerLogs(context.Background(), model.ContainerLogsOptions{Target: "--since=1h"}, nil); !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput, got %v", err)
+		}
+
+		mock.StubPath("docker", "/usr/local/bin/docker", nil)
+		mock.HandleStream("docker", func(_ context.Context, _ execx.Command, _ func(string)) error {
+			return &execx.ExecError{
+				Name:     "docker",
+				ExitCode: 1,
+				Stderr:   "Error response from daemon: No such container: ghost",
+				Err:      errors.New("exit status 1"),
+			}
+		})
+		if err := p.StreamContainerLogs(context.Background(), model.ContainerLogsOptions{Target: "ghost"}, nil); !errors.Is(err, model.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound, got %v", err)
+		}
+	})
+}

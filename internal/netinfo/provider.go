@@ -304,14 +304,29 @@ func (p *Provider) CheckTCP(ctx context.Context, host string, port int) (model.C
 	return p.CheckPort(ctx, host, port)
 }
 
-// FlushDNS flushes the macOS user-level DNS cache or previews both required commands on dry-run.
-// It NEVER invokes interactive sudo.
+// FlushDNS flushes the macOS DNS cache or previews both required commands on dry-run.
+// When running as root (geteuid() == 0), it runs BOTH `dscacheutil -flushcache` and
+// `killall -HUP mDNSResponder`. When non-root, it runs only `dscacheutil -flushcache`
+// and emits a manual sudo hint — it NEVER invokes interactive sudo.
 func (p *Provider) FlushDNS(ctx context.Context, dryRun bool) (model.ActionResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
+	isRoot := p.getEUID() == 0
+
 	if dryRun {
+		if isRoot {
+			return model.ActionResult{
+				Action:       "dns-flush",
+				Target:       "macos-dns-cache",
+				DryRun:       true,
+				Succeeded:    true,
+				Summary:      "dry-run: would run `dscacheutil -flushcache && killall -HUP mDNSResponder`",
+				CommandLine:  []string{"dscacheutil", "-flushcache", "&&", "killall", "-HUP", "mDNSResponder"},
+				RequiresSudo: false,
+			}, nil
+		}
 		return model.ActionResult{
 			Action:       "dns-flush",
 			Target:       "macos-dns-cache",
@@ -342,8 +357,8 @@ func (p *Provider) FlushDNS(ctx context.Context, dryRun bool) (model.ActionResul
 		return result, err
 	}
 
-	result.Succeeded = true
-	if p.getEUID() != 0 {
+	if !isRoot {
+		result.Succeeded = true
 		result.RequiresSudo = true
 		result.Warnings = []string{
 			"mDNSResponder restart requires root privileges; run manually: sudo killall -HUP mDNSResponder",
@@ -352,6 +367,22 @@ func (p *Provider) FlushDNS(ctx context.Context, dryRun bool) (model.ActionResul
 		return result, nil
 	}
 
-	result.Summary = "flushed directory service cache (dscacheutil -flushcache)"
+	result.CommandLine = []string{"dscacheutil", "-flushcache", "&&", "killall", "-HUP", "mDNSResponder"}
+	_, killErr := p.runner.Run(ctx, execx.Command{
+		Name: "killall",
+		Args: []string{"-HUP", "mDNSResponder"},
+	})
+	if killErr != nil {
+		result.Succeeded = false
+		result.Summary = "flushed directory service cache (dscacheutil -flushcache), but failed to signal mDNSResponder"
+		if errors.Is(killErr, execx.ErrCommandNotFound) {
+			return result, fmt.Errorf("%w: killall binary not found", model.ErrNotAvailable)
+		}
+		return result, killErr
+	}
+
+	result.Succeeded = true
+	result.RequiresSudo = false
+	result.Summary = "flushed DNS cache (dscacheutil -flushcache && killall -HUP mDNSResponder)"
 	return result, nil
 }

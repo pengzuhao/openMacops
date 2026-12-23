@@ -22,20 +22,22 @@ type pathEntry struct {
 	err      error
 }
 
-// MockRunner is a thread-safe test double for Runner.
+// MockRunner is a thread-safe test double for Runner and StreamRunner.
 type MockRunner struct {
-	mu       sync.Mutex
-	stubs    []stubEntry
-	handlers map[string]func(ctx context.Context, cmd Command) (Result, error)
-	paths    map[string]pathEntry
-	calls    []Command
+	mu             sync.Mutex
+	stubs          []stubEntry
+	handlers       map[string]func(ctx context.Context, cmd Command) (Result, error)
+	streamHandlers map[string]func(ctx context.Context, cmd Command, onLine func(line string)) error
+	paths          map[string]pathEntry
+	calls          []Command
 }
 
 // NewMockRunner creates an empty MockRunner.
 func NewMockRunner() *MockRunner {
 	return &MockRunner{
-		handlers: make(map[string]func(ctx context.Context, cmd Command) (Result, error)),
-		paths:    make(map[string]pathEntry),
+		handlers:       make(map[string]func(ctx context.Context, cmd Command) (Result, error)),
+		streamHandlers: make(map[string]func(ctx context.Context, cmd Command, onLine func(line string)) error),
+		paths:          make(map[string]pathEntry),
 	}
 }
 
@@ -72,6 +74,14 @@ func (m *MockRunner) Handle(name string, fn func(ctx context.Context, cmd Comman
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.handlers[name] = fn
+	return m
+}
+
+// HandleStream registers a dynamic streaming callback for any Stream invocation of binary name.
+func (m *MockRunner) HandleStream(name string, fn func(ctx context.Context, cmd Command, onLine func(line string)) error) *MockRunner {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.streamHandlers[name] = fn
 	return m
 }
 
@@ -172,6 +182,51 @@ func (m *MockRunner) Run(ctx context.Context, cmd Command) (Result, error) {
 	}
 }
 
+// Stream dispatches to a registered HandleStream callback or falls back to Run and emits output lines.
+func (m *MockRunner) Stream(ctx context.Context, cmd Command, onLine func(line string)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(cmd.Name) == "" {
+		return ErrEmptyCommand
+	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return &ExecError{Name: cmd.Name, ExitCode: -1, Err: ErrTimeout}
+		}
+		return &ExecError{Name: cmd.Name, ExitCode: -1, Err: ErrCanceled}
+	}
+
+	m.mu.Lock()
+	fn, ok := m.streamHandlers[cmd.Name]
+	if ok {
+		m.calls = append(m.calls, cloneCommand(cmd))
+	}
+	m.mu.Unlock()
+
+	if ok {
+		return fn(ctx, cloneCommand(cmd), onLine)
+	}
+
+	res, err := m.Run(ctx, cmd)
+	if onLine != nil {
+		combined := res.Stdout
+		if res.Stderr != "" {
+			if combined != "" && !strings.HasSuffix(combined, "\n") {
+				combined += "\n"
+			}
+			combined += res.Stderr
+		}
+		trimmed := strings.TrimRight(combined, "\n")
+		if trimmed != "" {
+			for _, line := range strings.Split(trimmed, "\n") {
+				onLine(strings.TrimSuffix(line, "\r"))
+			}
+		}
+	}
+	return err
+}
+
 func cloneCommand(c Command) Command {
 	return Command{
 		Name:    c.Name,
@@ -184,6 +239,8 @@ func cloneCommand(c Command) Command {
 }
 
 var (
-	_ Runner = (*OSRunner)(nil)
-	_ Runner = (*MockRunner)(nil)
+	_ Runner       = (*OSRunner)(nil)
+	_ Runner       = (*MockRunner)(nil)
+	_ StreamRunner = (*OSRunner)(nil)
+	_ StreamRunner = (*MockRunner)(nil)
 )

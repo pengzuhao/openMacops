@@ -25,6 +25,13 @@ const (
 
 const tabCount = 5
 
+const (
+	defaultAutoRefreshInterval = 3 * time.Second
+	maxLogBufferLines          = 5000
+	defaultNetCheckTarget      = "1.1.1.1:443"
+	dnsFlushClipboardCmd       = "dscacheutil -flushcache && sudo killall -HUP mDNSResponder"
+)
+
 // Name returns the human-readable title of t.
 func (t Tab) Name() string {
 	switch t {
@@ -45,10 +52,12 @@ func (t Tab) Name() string {
 
 // Options configures a macops TUI instance.
 type Options struct {
-	Providers model.Providers
-	Version   string
-	DryRun    bool
-	Timeout   time.Duration
+	Providers       model.Providers
+	Runner          execx.Runner
+	Version         string
+	DryRun          bool
+	Timeout         time.Duration
+	RefreshInterval time.Duration
 }
 
 type noticeLevel int
@@ -138,15 +147,57 @@ type logsLoadedMsg struct {
 	err    error
 }
 
+type startAutoRefreshMsg struct{}
+
+type autoRefreshTickMsg struct {
+	seq int
+	at  time.Time
+}
+
+type logsStreamChunkMsg struct {
+	sessionID int
+	lines     []string
+	ch        <-chan string
+	errCh     <-chan error
+}
+
+type logsStreamEndedMsg struct {
+	sessionID int
+	err       error
+}
+
+type quickActionDoneMsg struct {
+	text  string
+	level noticeLevel
+	err   error
+}
+
+type netCheckDoneMsg struct {
+	target string
+	res    model.ConnectivityCheck
+	err    error
+}
+
+type netCheckRecord struct {
+	target string
+	res    model.ConnectivityCheck
+	err    string
+}
+
 // Model is the Bubble Tea state machine for macops.
 type Model struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	providers model.Providers
+	runner    execx.Runner
 	version   string
 	hostname  string
 	dryRun    bool
 	timeout   time.Duration
+
+	refreshInterval   time.Duration
+	autoRefreshPaused bool
+	tickSeq           int
 
 	width  int
 	height int
@@ -163,12 +214,22 @@ type Model struct {
 	showAllHosts bool
 	showAllDNS   bool
 
-	showLogs    bool
-	logsTarget  string
-	logsLoading bool
-	logsLines   []string
-	logsScroll  int
-	logsErr     string
+	showLogs       bool
+	logsTarget     string
+	logsLoading    bool
+	logsFollowing  bool
+	logsAutoScroll bool
+	logsSessionID  int
+	logsCancel     context.CancelFunc
+	logsLines      []string
+	logsScroll     int
+	logsErr        string
+
+	showNetCheck    bool
+	netCheckInput   string
+	netCheckLoading bool
+	netCheckErr     string
+	netCheckResults []netCheckRecord
 
 	confirm *pendingConfirm
 	notice  notice
@@ -195,6 +256,14 @@ func NewModel(parent context.Context, opts Options) *Model {
 	if timeout <= 0 {
 		timeout = execx.DefaultTimeout
 	}
+	runner := opts.Runner
+	if runner == nil {
+		runner = execx.NewOSRunner(timeout)
+	}
+	refreshInterval := opts.RefreshInterval
+	if refreshInterval <= 0 {
+		refreshInterval = defaultAutoRefreshInterval
+	}
 	version := strings.TrimSpace(opts.Version)
 	if version == "" {
 		version = "dev"
@@ -205,16 +274,19 @@ func NewModel(parent context.Context, opts Options) *Model {
 	}
 
 	return &Model{
-		ctx:       ctx,
-		cancel:    cancel,
-		providers: opts.Providers,
-		version:   version,
-		hostname:  hostname,
-		dryRun:    opts.DryRun,
-		timeout:   timeout,
-		width:     100,
-		height:    30,
-		activeTab: TabOverview,
+		ctx:             ctx,
+		cancel:          cancel,
+		providers:       opts.Providers,
+		runner:          runner,
+		version:         version,
+		hostname:        hostname,
+		dryRun:          opts.DryRun,
+		timeout:         timeout,
+		refreshInterval: refreshInterval,
+		logsAutoScroll:  true,
+		width:           100,
+		height:          30,
+		activeTab:       TabOverview,
 		ports: model.PortsSnapshot{
 			Entries: []model.PortEntry{},
 		},
@@ -236,8 +308,9 @@ func NewModel(parent context.Context, opts Options) *Model {
 	}
 }
 
-// Cancel cancels the model's context, aborting any in-flight provider operations.
+// Cancel cancels the model's context, aborting any in-flight provider operations and log streams.
 func (m *Model) Cancel() {
+	m.stopLogStream()
 	if m.cancel != nil {
 		m.cancel()
 	}
@@ -272,9 +345,39 @@ func runProgram(ctx context.Context, opts Options, extraOpts ...tea.ProgramOptio
 	return err
 }
 
-// Init kicks off asynchronous loading of all four domains.
+// Init kicks off asynchronous loading of all four domains and arms the 3s auto-refresh ticker.
 func (m *Model) Init() tea.Cmd {
-	return m.refreshAllCmd()
+	m.loadingPorts = true
+	m.loadingTunnels = true
+	m.loadingNet = true
+	m.loadingDocker = true
+	return tea.Batch(
+		m.fetchPortsCmd(),
+		m.fetchTunnelsCmd(),
+		m.fetchNetCmd(),
+		m.fetchDockerCmd(),
+		func() tea.Msg { return startAutoRefreshMsg{} },
+	)
+}
+
+func (m *Model) scheduleTickCmd() tea.Cmd {
+	if m.autoRefreshPaused || m.refreshInterval <= 0 {
+		return nil
+	}
+	seq := m.tickSeq
+	interval := m.refreshInterval
+	return tea.Tick(interval, func(t time.Time) tea.Msg {
+		return autoRefreshTickMsg{seq: seq, at: t}
+	})
+}
+
+func (m *Model) stopLogStream() {
+	if m.logsCancel != nil {
+		m.logsCancel()
+		m.logsCancel = nil
+	}
+	m.logsFollowing = false
+	m.logsSessionID++
 }
 
 func (m *Model) isLoading() bool {
@@ -453,6 +556,108 @@ func (m *Model) fetchContainerLogsCmd(target string, tail int) tea.Cmd {
 	}
 }
 
+func (m *Model) startLogStreamCmd(target string, tail int) tea.Cmd {
+	m.stopLogStream()
+	sessionID := m.logsSessionID
+	p := m.providers.Docker
+	if p == nil {
+		m.logsLoading = false
+		m.logsErr = fmt.Sprintf("%v: docker provider not configured", model.ErrNotAvailable)
+		return nil
+	}
+
+	streamCtx, streamCancel := context.WithCancel(m.ctx)
+	m.logsCancel = streamCancel
+	m.logsFollowing = true
+	m.logsAutoScroll = true
+	m.logsLoading = true
+	m.logsErr = ""
+	m.logsLines = nil
+	m.logsScroll = 0
+
+	lineCh := make(chan string, 128)
+	errCh := make(chan error, 1)
+	opts := model.ContainerLogsOptions{
+		Target: target,
+		Tail:   tail,
+	}
+
+	go func() {
+		defer close(errCh)
+		defer close(lineCh)
+		var streamErr error
+		if streamer, ok := p.(model.ContainerLogStreamer); ok {
+			streamErr = streamer.StreamContainerLogs(streamCtx, opts, func(line string) {
+				select {
+				case lineCh <- line:
+				case <-streamCtx.Done():
+				}
+			})
+		} else {
+			logs, err := p.ContainerLogs(streamCtx, opts)
+			streamErr = err
+			if err == nil {
+				trimmed := strings.TrimRight(logs, "\n")
+				if trimmed != "" {
+					for _, line := range strings.Split(trimmed, "\n") {
+						select {
+						case lineCh <- strings.TrimSuffix(line, "\r"):
+						case <-streamCtx.Done():
+							errCh <- streamCtx.Err()
+							return
+						}
+					}
+				}
+			}
+		}
+		errCh <- streamErr
+	}()
+
+	return waitForLogStreamCmd(sessionID, lineCh, errCh)
+}
+
+func waitForLogStreamCmd(sessionID int, ch <-chan string, errCh <-chan error) tea.Cmd {
+	return func() tea.Msg {
+		first, ok := <-ch
+		if !ok {
+			return logsStreamEndedMsg{
+				sessionID: sessionID,
+				err:       <-errCh,
+			}
+		}
+		lines := make([]string, 1, 16)
+		lines[0] = first
+		// Drain any additional buffered lines without blocking so UI stays smooth under high log volume.
+		for len(lines) < 64 {
+			select {
+			case next, open := <-ch:
+				if !open {
+					return logsStreamChunkMsg{
+						sessionID: sessionID,
+						lines:     lines,
+						ch:        ch,
+						errCh:     errCh,
+					}
+				}
+				lines = append(lines, next)
+			default:
+				return logsStreamChunkMsg{
+					sessionID: sessionID,
+					lines:     lines,
+					ch:        ch,
+					errCh:     errCh,
+				}
+			}
+		}
+		return logsStreamChunkMsg{
+			sessionID: sessionID,
+			lines:     lines,
+			ch:        ch,
+			errCh:     errCh,
+		}
+	}
+}
+
 // --- Filtered row projections ---
 
 func (m *Model) filteredPorts() []model.PortEntry {
@@ -462,13 +667,38 @@ func (m *Model) filteredPorts() []model.PortEntry {
 	}
 	out := make([]model.PortEntry, 0, len(m.ports.Entries))
 	for _, e := range m.ports.Entries {
-		hay := strings.ToLower(fmt.Sprintf("%d %s %d %s %s %s %s %s",
-			e.Port, e.Address, e.PID, e.ProcessName, e.Service, e.GitRepo, e.Project, e.User))
+		hay := strings.ToLower(fmt.Sprintf("%d %s %s %d %s %s %s %s %s",
+			e.Port, e.Protocol, e.Address, e.PID, e.ProcessName, e.Service, e.GitRepo, e.Project, e.User))
 		if strings.Contains(hay, q) {
 			out = append(out, e)
 		}
 	}
 	return out
+}
+
+func tunnelLocalBindPort(r tunnelRow) (int, bool) {
+	var fwds []model.ForwardSpec
+	if r.isActive {
+		fwds = r.active.Forwards
+	} else {
+		fwds = r.config.Forwards
+	}
+	fallback := 0
+	for _, f := range fwds {
+		if f.BindPort <= 0 {
+			continue
+		}
+		if f.Type == model.ForwardLocal {
+			return f.BindPort, true
+		}
+		if fallback == 0 && f.Type == model.ForwardDynamic {
+			fallback = f.BindPort
+		}
+	}
+	if fallback > 0 {
+		return fallback, true
+	}
+	return 0, false
 }
 
 func (m *Model) filteredTunnels() []tunnelRow {

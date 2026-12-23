@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// lsofSocket holds raw socket fields extracted from `lsof -nP -iTCP -sTCP:LISTEN -F pcuLnPT`.
+// lsofSocket holds raw socket fields extracted from `lsof -nP -iTCP -sTCP:LISTEN -iUDP -F pcuLnPT`.
 type lsofSocket struct {
 	PID      int
 	Command  string
@@ -34,8 +34,9 @@ type psProc struct {
 	Comm string
 }
 
-// parseLsofListen parses machine-readable `lsof -nP -iTCP -sTCP:LISTEN -F pcuLnPT` output.
-// It deduplicates identical (pid, protocol, address, port) sockets while preserving order.
+// parseLsofListen parses machine-readable `lsof -nP -iTCP -sTCP:LISTEN -iUDP -F pcuLnPT` output.
+// It keeps TCP LISTEN sockets and bound (unconnected) UDP sockets, deduplicating identical
+// (pid, protocol, address, port) sockets while preserving order.
 func parseLsofListen(stdout string) []lsofSocket {
 	if strings.TrimSpace(stdout) == "" {
 		return nil
@@ -139,7 +140,9 @@ func parseLsofListen(stdout string) []lsofSocket {
 		case 'n':
 			if curFile.name != "" {
 				// Defensive flush if a stream omitted `f` records between sockets.
+				prevProto := curFile.protocol
 				flushFile()
+				curFile.protocol = prevProto
 			}
 			curFile.name = strings.TrimSpace(val)
 		case 'T':

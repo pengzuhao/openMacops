@@ -352,9 +352,30 @@ func TestFlushDNS_DryRunAndNonRootNeverInvokesSudo(t *testing.T) {
 		}
 	})
 
-	t.Run("real run as root executes only dscacheutil without sudo warning", func(t *testing.T) {
+	t.Run("dry-run as root previews both commands without sudo and makes zero calls", func(t *testing.T) {
+		runner := execx.NewMockRunner()
+		p := NewProvider(runner, WithGetEUID(func() int { return 0 }))
+
+		res, err := p.FlushDNS(context.Background(), true)
+		if err != nil {
+			t.Fatalf("dry-run FlushDNS as root failed: %v", err)
+		}
+		if !res.DryRun || !res.Succeeded || res.RequiresSudo {
+			t.Fatalf("unexpected root dry-run result: %+v", res)
+		}
+		wantCmds := []string{"dscacheutil", "-flushcache", "&&", "killall", "-HUP", "mDNSResponder"}
+		if !slices.Equal(res.CommandLine, wantCmds) {
+			t.Fatalf("CommandLine mismatch:\n got: %v\nwant: %v", res.CommandLine, wantCmds)
+		}
+		if len(runner.Calls()) != 0 {
+			t.Fatalf("dry-run must not execute commands, got %v", runner.Calls())
+		}
+	})
+
+	t.Run("real run as root executes BOTH dscacheutil and killall -HUP mDNSResponder", func(t *testing.T) {
 		runner := execx.NewMockRunner()
 		runner.Stub("dscacheutil", []string{"-flushcache"}, execx.Result{ExitCode: 0}, nil)
+		runner.Stub("killall", []string{"-HUP", "mDNSResponder"}, execx.Result{ExitCode: 0}, nil)
 		p := NewProvider(runner, WithGetEUID(func() int { return 0 }))
 
 		res, err := p.FlushDNS(context.Background(), false)
@@ -364,9 +385,36 @@ func TestFlushDNS_DryRunAndNonRootNeverInvokesSudo(t *testing.T) {
 		if res.DryRun || !res.Succeeded || res.RequiresSudo || len(res.Warnings) != 0 {
 			t.Fatalf("unexpected root FlushDNS result: %+v", res)
 		}
+		wantCmds := []string{"dscacheutil", "-flushcache", "&&", "killall", "-HUP", "mDNSResponder"}
+		if !slices.Equal(res.CommandLine, wantCmds) {
+			t.Fatalf("CommandLine = %v, want %v", res.CommandLine, wantCmds)
+		}
 		calls := runner.Calls()
-		if len(calls) != 1 || calls[0].Name != "dscacheutil" {
-			t.Fatalf("expected only dscacheutil call, got %+v", calls)
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 calls (dscacheutil + killall), got %+v", calls)
+		}
+		if calls[0].Name != "dscacheutil" || !slices.Equal(calls[0].Args, []string{"-flushcache"}) {
+			t.Fatalf("unexpected first call: %+v", calls[0])
+		}
+		if calls[1].Name != "killall" || !slices.Equal(calls[1].Args, []string{"-HUP", "mDNSResponder"}) {
+			t.Fatalf("unexpected second call: %+v", calls[1])
+		}
+	})
+
+	t.Run("real run as root propagates killall failure", func(t *testing.T) {
+		runner := execx.NewMockRunner()
+		runner.Stub("dscacheutil", []string{"-flushcache"}, execx.Result{ExitCode: 0}, nil)
+		runner.Stub("killall", []string{"-HUP", "mDNSResponder"},
+			execx.Result{ExitCode: 1, Stderr: "No matching processes were found"},
+			&execx.ExecError{Name: "killall", ExitCode: 1, Err: errors.New("exit status 1")})
+		p := NewProvider(runner, WithGetEUID(func() int { return 0 }))
+
+		res, err := p.FlushDNS(context.Background(), false)
+		if err == nil {
+			t.Fatal("expected error when killall fails")
+		}
+		if res.Succeeded {
+			t.Fatalf("expected Succeeded=false when killall fails, got %+v", res)
 		}
 	})
 

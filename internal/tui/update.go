@@ -2,11 +2,15 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/penghao/macops/internal/execx"
 	"github.com/penghao/macops/internal/model"
 )
 
@@ -86,8 +90,22 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case startAutoRefreshMsg:
+		return m, m.scheduleTickCmd()
+
+	case autoRefreshTickMsg:
+		if m.autoRefreshPaused || msg.seq != m.tickSeq {
+			return m, nil
+		}
+		nextTick := m.scheduleTickCmd()
+		// Never disrupt active modals, confirmations, filter input, inline net check, or live logs.
+		if m.confirm != nil || m.showLogs || m.showHelp || m.filtering || m.showNetCheck || m.isLoading() {
+			return m, nextTick
+		}
+		return m, tea.Batch(m.refreshAllCmd(), nextTick)
+
 	case logsLoadedMsg:
-		if !m.showLogs || msg.target != m.logsTarget {
+		if !m.showLogs || msg.target != m.logsTarget || m.logsFollowing {
 			return m, nil
 		}
 		m.logsLoading = false
@@ -109,6 +127,75 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				maxScroll = 0
 			}
 			m.logsScroll = maxScroll
+		}
+		return m, nil
+
+	case logsStreamChunkMsg:
+		if !m.showLogs || !m.logsFollowing || msg.sessionID != m.logsSessionID {
+			return m, nil
+		}
+		m.logsLoading = false
+		m.logsErr = ""
+		m.logsLines = append(m.logsLines, msg.lines...)
+		if len(m.logsLines) > maxLogBufferLines {
+			excess := len(m.logsLines) - maxLogBufferLines
+			m.logsLines = append([]string(nil), m.logsLines[excess:]...)
+			if m.logsScroll > excess {
+				m.logsScroll -= excess
+			} else {
+				m.logsScroll = 0
+			}
+		}
+		if m.logsAutoScroll {
+			maxScroll := len(m.logsLines) - m.logsViewportHeight()
+			if maxScroll < 0 {
+				maxScroll = 0
+			}
+			m.logsScroll = maxScroll
+		}
+		return m, waitForLogStreamCmd(msg.sessionID, msg.ch, msg.errCh)
+
+	case logsStreamEndedMsg:
+		if msg.sessionID != m.logsSessionID {
+			return m, nil
+		}
+		m.logsLoading = false
+		m.logsFollowing = false
+		if m.logsCancel != nil {
+			m.logsCancel()
+			m.logsCancel = nil
+		}
+		if msg.err != nil && !errors.Is(msg.err, context.Canceled) && !errors.Is(msg.err, execx.ErrCanceled) {
+			m.logsErr = msg.err.Error()
+		}
+		return m, nil
+
+	case quickActionDoneMsg:
+		if msg.err != nil {
+			m.notice = notice{level: noticeError, text: msg.err.Error()}
+			return m, nil
+		}
+		lvl := msg.level
+		if lvl == noticeNone {
+			lvl = noticeInfo
+		}
+		m.notice = notice{level: lvl, text: msg.text}
+		return m, nil
+
+	case netCheckDoneMsg:
+		m.netCheckLoading = false
+		if msg.err != nil {
+			m.netCheckErr = msg.err.Error()
+			return m, nil
+		}
+		m.netCheckErr = ""
+		rec := netCheckRecord{
+			target: msg.target,
+			res:    msg.res,
+		}
+		m.netCheckResults = append([]netCheckRecord{rec}, m.netCheckResults...)
+		if len(m.netCheckResults) > 6 {
+			m.netCheckResults = m.netCheckResults[:6]
 		}
 		return m, nil
 
@@ -159,6 +246,11 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleLogsKey(key)
 	}
 
+	// Inline net check overlay consumes keys until dismissed.
+	if m.showNetCheck {
+		return m.handleNetCheckKey(msg)
+	}
+
 	// Confirmation prompt consumes keys until confirmed or canceled.
 	if m.confirm != nil {
 		return m.handleConfirmKey(key)
@@ -201,9 +293,35 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "l":
 		if m.activeTab == TabContainers {
-			return m.openContainerLogs()
+			return m.openContainerLogs(false)
 		}
 		m.switchTab(Tab((int(m.activeTab) + 1) % tabCount))
+		return m, nil
+
+	case "f":
+		if m.activeTab == TabContainers {
+			return m.openContainerLogs(true)
+		}
+		return m, nil
+
+	case "p":
+		m.autoRefreshPaused = !m.autoRefreshPaused
+		m.tickSeq++
+		if m.autoRefreshPaused {
+			m.notice = notice{level: noticeInfo, text: "Auto-refresh paused (press p to resume)"}
+			return m, nil
+		}
+		m.notice = notice{level: noticeInfo, text: fmt.Sprintf("Auto-refresh resumed (every %s)", formatRefreshInterval(m.refreshInterval))}
+		return m, m.scheduleTickCmd()
+
+	case "o":
+		return m.openInBrowser()
+
+	case "c":
+		return m.copyContextualToClipboard()
+
+	case "n":
+		m.openNetCheck()
 		return m, nil
 
 	case "shift+tab", "h", "left":
@@ -270,7 +388,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) openContainerLogs() (tea.Model, tea.Cmd) {
+func (m *Model) openContainerLogs(follow bool) (tea.Model, tea.Cmd) {
 	rows := m.filteredContainers()
 	if len(rows) == 0 {
 		m.notice = notice{level: noticeWarn, text: "No container selected."}
@@ -286,10 +404,15 @@ func (m *Model) openContainerLogs() (tea.Model, tea.Cmd) {
 	}
 	m.showLogs = true
 	m.logsTarget = row.container.Name
-	m.logsLoading = true
-	m.logsLines = nil
 	m.logsErr = ""
 	m.logsScroll = 0
+	if follow {
+		return m, m.startLogStreamCmd(row.container.Name, 100)
+	}
+	m.stopLogStream()
+	m.logsLoading = true
+	m.logsLines = nil
+	m.logsAutoScroll = true
 	return m, m.fetchContainerLogsCmd(row.container.Name, 100)
 }
 
@@ -300,11 +423,25 @@ func (m *Model) handleLogsKey(key string) (tea.Model, tea.Cmd) {
 	}
 	switch key {
 	case "esc", "q", "l":
+		m.stopLogStream()
 		m.showLogs = false
 		m.logsLoading = false
 		return m, nil
+	case "f":
+		if m.logsFollowing {
+			m.stopLogStream()
+			m.logsLoading = false
+			return m, nil
+		}
+		if m.logsTarget != "" {
+			return m, m.startLogStreamCmd(m.logsTarget, 100)
+		}
+		return m, nil
 	case "r":
 		if m.logsTarget != "" {
+			if m.logsFollowing {
+				return m, m.startLogStreamCmd(m.logsTarget, 100)
+			}
 			m.logsLoading = true
 			m.logsErr = ""
 			return m, m.fetchContainerLogsCmd(m.logsTarget, 100)
@@ -314,26 +451,270 @@ func (m *Model) handleLogsKey(key string) (tea.Model, tea.Cmd) {
 		if m.logsScroll < maxScroll {
 			m.logsScroll++
 		}
+		m.logsAutoScroll = m.logsScroll >= maxScroll
 		return m, nil
 	case "k", "up":
 		if m.logsScroll > 0 {
 			m.logsScroll--
 		}
+		m.logsAutoScroll = false
 		return m, nil
 	case "pgdown", "ctrl+d":
 		m.logsScroll = clampInt(m.logsScroll+m.logsViewportHeight()/2+1, 0, maxScroll)
+		m.logsAutoScroll = m.logsScroll >= maxScroll
 		return m, nil
 	case "pgup", "ctrl+u":
 		m.logsScroll = clampInt(m.logsScroll-(m.logsViewportHeight()/2+1), 0, maxScroll)
+		m.logsAutoScroll = false
 		return m, nil
 	case "g":
 		m.logsScroll = 0
+		m.logsAutoScroll = false
 		return m, nil
 	case "G":
 		m.logsScroll = maxScroll
+		m.logsAutoScroll = true
 		return m, nil
 	}
 	return m, nil
+}
+
+func (m *Model) openInBrowser() (tea.Model, tea.Cmd) {
+	var port int
+	switch m.activeTab {
+	case TabPorts:
+		rows := m.filteredPorts()
+		if len(rows) == 0 {
+			m.notice = notice{level: noticeWarn, text: "No listening port selected."}
+			return m, nil
+		}
+		entry := rows[clampInt(m.cursors[TabPorts], 0, len(rows)-1)]
+		port = entry.Port
+
+	case TabTunnels:
+		rows := m.filteredTunnels()
+		if len(rows) == 0 {
+			m.notice = notice{level: noticeWarn, text: "No tunnel selected."}
+			return m, nil
+		}
+		row := rows[clampInt(m.cursors[TabTunnels], 0, len(rows)-1)]
+		p, ok := tunnelLocalBindPort(row)
+		if !ok {
+			m.notice = notice{level: noticeWarn, text: "Selected tunnel has no local port to open."}
+			return m, nil
+		}
+		port = p
+
+	default:
+		m.notice = notice{level: noticeInfo, text: "Press o on Ports or Tunnels tab to open http://localhost:<port>."}
+		return m, nil
+	}
+
+	url := fmt.Sprintf("http://localhost:%d", port)
+	if m.dryRun {
+		m.notice = notice{level: noticeWarn, text: fmt.Sprintf("[DRY-RUN] Would open %s", url)}
+		return m, nil
+	}
+
+	runner := m.runner
+	baseCtx := m.ctx
+	timeout := m.timeout
+	return m, func() tea.Msg {
+		ctx, cancel := context.WithTimeout(baseCtx, timeout)
+		defer cancel()
+		_, err := runner.Run(ctx, execx.Command{
+			Name: "open",
+			Args: []string{url},
+		})
+		if err != nil {
+			return quickActionDoneMsg{err: fmt.Errorf("failed to open %s: %w", url, err)}
+		}
+		return quickActionDoneMsg{text: fmt.Sprintf("Opened %s in browser", url), level: noticeInfo}
+	}
+}
+
+func (m *Model) copyContextualToClipboard() (tea.Model, tea.Cmd) {
+	var payload, label string
+
+	switch m.activeTab {
+	case TabPorts:
+		rows := m.filteredPorts()
+		if len(rows) == 0 {
+			m.notice = notice{level: noticeWarn, text: "No listening port selected."}
+			return m, nil
+		}
+		entry := rows[clampInt(m.cursors[TabPorts], 0, len(rows)-1)]
+		payload = fmt.Sprintf("http://localhost:%d", entry.Port)
+		label = fmt.Sprintf("Copied %s (pid %d, port %d)", payload, entry.PID, entry.Port)
+
+	case TabTunnels:
+		rows := m.filteredTunnels()
+		if len(rows) == 0 {
+			m.notice = notice{level: noticeWarn, text: "No tunnel selected."}
+			return m, nil
+		}
+		row := rows[clampInt(m.cursors[TabTunnels], 0, len(rows)-1)]
+		if port, ok := tunnelLocalBindPort(row); ok {
+			payload = fmt.Sprintf("http://localhost:%d", port)
+			alias := row.config.Alias
+			if row.isActive {
+				alias = row.active.HostAlias
+			}
+			if alias != "" {
+				label = fmt.Sprintf("Copied %s (%s)", payload, alias)
+			} else {
+				label = fmt.Sprintf("Copied %s", payload)
+			}
+		} else if row.isActive {
+			payload = strconv.Itoa(row.active.PID)
+			label = fmt.Sprintf("Copied PID %s", payload)
+		} else {
+			payload = row.config.Alias
+			label = fmt.Sprintf("Copied host alias %s", payload)
+		}
+
+	case TabNetwork:
+		payload = dnsFlushClipboardCmd
+		label = "Copied DNS flush command: " + dnsFlushClipboardCmd
+
+	case TabContainers:
+		rows := m.filteredContainers()
+		if len(rows) == 0 {
+			m.notice = notice{level: noticeWarn, text: "No container or service selected."}
+			return m, nil
+		}
+		row := rows[clampInt(m.cursors[TabContainers], 0, len(rows)-1)]
+		if row.isBrew {
+			payload = row.brew.Name
+			label = fmt.Sprintf("Copied brew service %s", payload)
+		} else {
+			payload = row.container.Name
+			if payload == "" {
+				payload = row.container.ID
+			}
+			shortID := row.container.ID
+			if len(shortID) > 12 {
+				shortID = shortID[:12]
+			}
+			if shortID != "" && shortID != payload {
+				label = fmt.Sprintf("Copied container %s (%s)", payload, shortID)
+			} else {
+				label = fmt.Sprintf("Copied container %s", payload)
+			}
+		}
+
+	default:
+		m.notice = notice{level: noticeInfo, text: "Select Ports, Tunnels, Network, or Containers tab to copy."}
+		return m, nil
+	}
+
+	runner := m.runner
+	baseCtx := m.ctx
+	timeout := m.timeout
+	return m, func() tea.Msg {
+		ctx, cancel := context.WithTimeout(baseCtx, timeout)
+		defer cancel()
+		_, err := runner.Run(ctx, execx.Command{
+			Name:  "pbcopy",
+			Stdin: []byte(payload),
+		})
+		if err != nil {
+			return quickActionDoneMsg{err: fmt.Errorf("clipboard copy failed: %w", err)}
+		}
+		return quickActionDoneMsg{text: label, level: noticeInfo}
+	}
+}
+
+func (m *Model) openNetCheck() {
+	m.showNetCheck = true
+	m.netCheckErr = ""
+	// Smart pre-fill from selected Port or Tunnel row when available.
+	switch m.activeTab {
+	case TabPorts:
+		rows := m.filteredPorts()
+		if len(rows) > 0 {
+			entry := rows[clampInt(m.cursors[TabPorts], 0, len(rows)-1)]
+			m.netCheckInput = fmt.Sprintf("127.0.0.1:%d", entry.Port)
+			return
+		}
+	case TabTunnels:
+		rows := m.filteredTunnels()
+		if len(rows) > 0 {
+			row := rows[clampInt(m.cursors[TabTunnels], 0, len(rows)-1)]
+			if port, ok := tunnelLocalBindPort(row); ok {
+				m.netCheckInput = fmt.Sprintf("127.0.0.1:%d", port)
+				return
+			}
+		}
+	}
+	if strings.TrimSpace(m.netCheckInput) == "" {
+		m.netCheckInput = ""
+	}
+}
+
+func (m *Model) handleNetCheckKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.Type {
+	case tea.KeyEsc:
+		m.showNetCheck = false
+		m.netCheckLoading = false
+		m.netCheckErr = ""
+		return m, nil
+	case tea.KeyEnter:
+		if m.netCheckLoading {
+			return m, nil
+		}
+		raw := strings.TrimSpace(m.netCheckInput)
+		if raw == "" {
+			raw = defaultNetCheckTarget
+			m.netCheckInput = raw
+		}
+		host, portStr, err := net.SplitHostPort(raw)
+		if err != nil || strings.TrimSpace(host) == "" {
+			m.netCheckErr = fmt.Sprintf("target %q must be in host:port format", raw)
+			return m, nil
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil {
+			m.netCheckErr = fmt.Sprintf("invalid port %q", portStr)
+			return m, nil
+		}
+		if err := model.ValidatePort(port); err != nil {
+			m.netCheckErr = err.Error()
+			return m, nil
+		}
+		m.netCheckErr = ""
+		m.netCheckLoading = true
+		p := m.providers.Net
+		baseCtx := m.ctx
+		timeout := m.timeout
+		target := raw
+		return m, func() tea.Msg {
+			if p == nil {
+				return netCheckDoneMsg{target: target, err: fmt.Errorf("%w: network provider not configured", model.ErrNotAvailable)}
+			}
+			ctx, cancel := context.WithTimeout(baseCtx, timeout)
+			defer cancel()
+			res, err := p.CheckPort(ctx, host, port)
+			return netCheckDoneMsg{target: target, res: res, err: err}
+		}
+	case tea.KeyBackspace, tea.KeyDelete:
+		cur := []rune(m.netCheckInput)
+		if len(cur) > 0 {
+			m.netCheckInput = string(cur[:len(cur)-1])
+		}
+		return m, nil
+	case tea.KeyRunes:
+		m.netCheckInput += string(msg.Runes)
+		return m, nil
+	}
+	return m, nil
+}
+
+func formatRefreshInterval(d time.Duration) string {
+	if d >= time.Second && d%time.Second == 0 {
+		return fmt.Sprintf("%ds", int(d/time.Second))
+	}
+	return d.String()
 }
 
 func (m *Model) handleFilterKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {

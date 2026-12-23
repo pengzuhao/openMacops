@@ -854,3 +854,48 @@ func TestUXFixes_CLIQuickFilterVersionKillHintTunnelsNetAndGrammar(t *testing.T)
 	}
 }
 
+func TestPortsCLIProtoColumnAndFilter(t *testing.T) {
+	p := model.Providers{
+		Ports: &fakePortsProvider{
+			listFn: func(_ context.Context) (model.PortsSnapshot, error) {
+				return model.PortsSnapshot{
+					Status: model.StatusAvailable,
+					Entries: []model.PortEntry{
+						{Protocol: "tcp", Address: "127.0.0.1", Port: 3000, PID: 4001, ProcessName: "node", Service: "vite"},
+						{Protocol: "udp", Address: "*", Port: 5353, PID: 700, ProcessName: "mDNSResponder", Protected: true},
+					},
+				}, nil
+			},
+		},
+	}
+
+	app, out, errOut := newTestApp(p)
+	if code := app.Run(context.Background(), []string{"ports"}); code != 0 {
+		t.Fatalf("macops ports failed: code=%d stderr=%q", code, errOut.String())
+	}
+	tableOut := out.String()
+	for _, want := range []string{"PORT", "PROTO", "TCP", "UDP", "3000", "5353"} {
+		if !strings.Contains(tableOut, want) {
+			t.Errorf("ports table missing %q:\n%s", want, tableOut)
+		}
+	}
+
+	// Quick filter by protocol "udp".
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"ports", "udp"}); code != 0 {
+		t.Fatalf("macops ports udp failed: code=%d", code)
+	}
+	if !strings.Contains(out.String(), "5353") || strings.Contains(out.String(), "3000") {
+		t.Fatalf("expected only UDP port 5353, got:\n%s", out.String())
+	}
+
+	// JSON output preserves protocol field.
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"ports", "--json"}); code != 0 {
+		t.Fatalf("macops ports --json failed: code=%d", code)
+	}
+	if !strings.Contains(out.String(), `"protocol": "tcp"`) || !strings.Contains(out.String(), `"protocol": "udp"`) {
+		t.Fatalf("ports JSON missing protocol fields:\n%s", out.String())
+	}
+}
+

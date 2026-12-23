@@ -39,11 +39,13 @@ func main() {
 	app := cli.NewApp(providers, version, func(ctx context.Context, cfg cli.TUIConfig) error {
 		return tui.Run(ctx, tui.Options{
 			Providers: cfg.Providers,
+			Runner:    cfg.Runner,
 			Version:   cfg.Version,
 			DryRun:    cfg.DryRun,
 			Timeout:   cfg.Timeout,
 		})
 	})
+	app.Runner = runner
 
 	os.Exit(app.Run(ctx, os.Args[1:]))
 }

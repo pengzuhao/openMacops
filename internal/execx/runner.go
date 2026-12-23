@@ -1,10 +1,12 @@
 package execx
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -79,6 +81,13 @@ func (e *ExecError) Unwrap() error {
 type Runner interface {
 	Run(ctx context.Context, cmd Command) (Result, error)
 	LookPath(file string) (string, error)
+}
+
+// StreamRunner extends Runner with line-by-line streaming execution for long-lived commands
+// such as `docker logs -f`.
+type StreamRunner interface {
+	Runner
+	Stream(ctx context.Context, cmd Command, onLine func(line string)) error
 }
 
 // OSRunner is the production Runner backed by os/exec with process-group cleanup.
@@ -267,4 +276,138 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 
 func (b *limitedBuffer) String() string {
 	return b.buf.String()
+}
+
+const maxStreamLineBytes = 1 << 20 // 1 MiB safety cap per streamed line
+
+// Stream runs cmd with merged stdout/stderr and invokes onLine for each emitted line until
+// EOF or context cancellation. Unlike Run, Stream does not apply DefaultTimeout when
+// cmd.Timeout <= 0 so streaming commands (e.g. `docker logs -f`) run until canceled or EOF.
+// On cancellation or timeout, the entire child process group is terminated with SIGKILL.
+func (r *OSRunner) Stream(ctx context.Context, cmd Command, onLine func(line string)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(cmd.Name) == "" {
+		return ErrEmptyCommand
+	}
+
+	var (
+		runCtx context.Context
+		cancel context.CancelFunc
+	)
+	if cmd.Timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, cmd.Timeout)
+	} else {
+		runCtx, cancel = context.WithCancel(ctx)
+	}
+	defer cancel()
+
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return &ExecError{Name: cmd.Name, ExitCode: -1, Err: err}
+	}
+
+	ec := exec.CommandContext(runCtx, cmd.Name, cmd.Args...)
+	ec.Dir = cmd.Dir
+	if len(cmd.Env) > 0 {
+		ec.Env = append(os.Environ(), cmd.Env...)
+	}
+	if len(cmd.Stdin) > 0 {
+		ec.Stdin = bytes.NewReader(cmd.Stdin)
+	}
+	ec.Stdout = pw
+	ec.Stderr = pw
+
+	ec.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	ec.Cancel = func() error {
+		if ec.Process == nil || ec.Process.Pid <= 0 {
+			return os.ErrProcessDone
+		}
+		killErr := syscall.Kill(-ec.Process.Pid, syscall.SIGKILL)
+		if errors.Is(killErr, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return killErr
+	}
+	ec.WaitDelay = defaultWaitDelay
+
+	if err := ec.Start(); err != nil {
+		_ = pw.Close()
+		_ = pr.Close()
+		if errors.Is(err, exec.ErrNotFound) || (ec.Process == nil && cmd.Dir == "" && errors.Is(err, os.ErrNotExist)) {
+			return &ExecError{Name: cmd.Name, ExitCode: -1, Err: ErrCommandNotFound}
+		}
+		return &ExecError{Name: cmd.Name, ExitCode: -1, Err: err}
+	}
+	// Close parent write-end immediately so EOF propagates as soon as child group exits.
+	_ = pw.Close()
+
+	// Keep a tiny rolling tail for error diagnostics if the command exits non-zero.
+	const tailRingSize = 4
+	var tailRing []string
+
+	reader := bufio.NewReaderSize(pr, 32*1024)
+	for {
+		line, readErr := readBoundedLine(reader, maxStreamLineBytes)
+		if line != "" || readErr == nil {
+			if len(tailRing) >= tailRingSize {
+				tailRing = tailRing[1:]
+			}
+			tailRing = append(tailRing, line)
+			if onLine != nil {
+				onLine(line)
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	_ = pr.Close()
+
+	waitErr := ec.Wait()
+	if waitErr == nil {
+		return nil
+	}
+
+	diag := strings.Join(tailRing, "\n")
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return &ExecError{Name: cmd.Name, ExitCode: -1, Stderr: diag, Err: ErrCanceled}
+	}
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		return &ExecError{Name: cmd.Name, ExitCode: -1, Stderr: diag, Err: ErrTimeout}
+	}
+
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		return &ExecError{Name: cmd.Name, ExitCode: exitErr.ExitCode(), Stderr: diag, Err: waitErr}
+	}
+	return &ExecError{Name: cmd.Name, ExitCode: -1, Stderr: diag, Err: waitErr}
+}
+
+func readBoundedLine(r *bufio.Reader, maxBytes int) (string, error) {
+	var b strings.Builder
+	for {
+		frag, isPrefix, err := r.ReadLine()
+		if len(frag) > 0 {
+			if maxBytes <= 0 {
+				b.Write(frag)
+			} else if rem := maxBytes - b.Len(); rem > 0 {
+				if len(frag) > rem {
+					b.Write(frag[:rem])
+				} else {
+					b.Write(frag)
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) && b.Len() > 0 {
+				return b.String(), io.EOF
+			}
+			return b.String(), err
+		}
+		if !isPrefix {
+			return b.String(), nil
+		}
+	}
 }

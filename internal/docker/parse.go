@@ -365,3 +365,49 @@ func parseLaunchctlList(raw string) map[string]launchctlEntry {
 	}
 	return out
 }
+
+type launchctlPrintInfo struct {
+	State        string
+	PID          int
+	LastExitCode int
+	HasLastExit  bool
+}
+
+// parseLaunchctlPrint extracts top-level state, pid, and last exit code fields
+// from `launchctl print system/<label>` output, ignoring nested blocks such as
+// `environment = { ... }` or `arguments = { ... }`.
+func parseLaunchctlPrint(raw string) launchctlPrintInfo {
+	var info launchctlPrintInfo
+	depth := 0
+	for _, rawLine := range strings.Split(raw, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if depth == 1 && !strings.HasSuffix(line, "{") && line != "}" {
+			if k, v, ok := strings.Cut(line, "="); ok {
+				key := strings.ToLower(strings.TrimSpace(k))
+				val := strings.TrimSpace(v)
+				switch key {
+				case "state":
+					info.State = strings.ToLower(val)
+				case "pid":
+					if pid, err := strconv.Atoi(val); err == nil && pid > 0 {
+						info.PID = pid
+					}
+				case "last exit code":
+					if code, err := strconv.Atoi(val); err == nil {
+						info.LastExitCode = code
+						info.HasLastExit = true
+					}
+				}
+			}
+		}
+		depth += strings.Count(line, "{")
+		depth -= strings.Count(line, "}")
+		if depth < 0 {
+			depth = 0
+		}
+	}
+	return info
+}

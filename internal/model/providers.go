@@ -30,6 +30,12 @@ type DockerProvider interface {
 	BrewServiceAction(ctx context.Context, name string, action ServiceAction, dryRun bool) (ActionResult, error)
 }
 
+// ContainerLogStreamer is an optional capability on DockerProvider supporting
+// live `docker logs -f --tail ...` streaming until ctx is canceled.
+type ContainerLogStreamer interface {
+	StreamContainerLogs(ctx context.Context, opts ContainerLogsOptions, onLine func(line string)) error
+}
+
 // Providers groups all four domain providers injected into the CLI and TUI layers.
 type Providers struct {
 	Ports   PortsProvider

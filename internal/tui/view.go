@@ -25,6 +25,9 @@ func (m *Model) View() string {
 	if m.showLogs {
 		return m.renderLogsOverlay(width, height)
 	}
+	if m.showNetCheck {
+		return m.renderNetCheckOverlay(width, height)
+	}
 
 	header := m.renderHeader(width)
 	tabs := m.renderTabs(width)
@@ -83,6 +86,11 @@ func (m *Model) renderHeader(width int) string {
 	}
 
 	rightParts := []string{}
+	if m.autoRefreshPaused {
+		rightParts = append(rightParts, stylePillWarn.Render("[PAUSED]"))
+	} else {
+		rightParts = append(rightParts, stylePillOK.Render("[auto "+formatRefreshInterval(m.refreshInterval)+"]"))
+	}
 	if m.isLoading() {
 		rightParts = append(rightParts, stylePillWarn.Render("syncing…"))
 	} else if !m.lastUpdated.IsZero() {
@@ -202,22 +210,45 @@ func (m *Model) renderFooter(width int) string {
 		)
 	}
 	switch m.activeTab {
+	case TabPorts:
+		items = append(items,
+			styleKey.Render("o")+" "+styleMuted.Render("open"),
+			styleKey.Render("c")+" "+styleMuted.Render("copy"),
+		)
 	case TabTunnels:
 		label := "all hosts"
 		if m.showAllHosts {
 			label = "tunnels only"
 		}
-		items = append(items, styleKey.Render("a")+" "+styleMuted.Render(label))
+		items = append(items,
+			styleKey.Render("o")+" "+styleMuted.Render("open"),
+			styleKey.Render("c")+" "+styleMuted.Render("copy"),
+			styleKey.Render("a")+" "+styleMuted.Render(label),
+		)
 	case TabNetwork:
 		label := "all DNS"
 		if m.showAllDNS {
 			label = "primary DNS"
 		}
-		items = append(items, styleKey.Render("a")+" "+styleMuted.Render(label))
+		items = append(items,
+			styleKey.Render("n")+" "+styleMuted.Render("net-check"),
+			styleKey.Render("c")+" "+styleMuted.Render("copy"),
+			styleKey.Render("a")+" "+styleMuted.Render(label),
+		)
 	case TabContainers:
-		items = append(items, styleKey.Render("l")+" "+styleMuted.Render("logs"))
+		items = append(items,
+			styleKey.Render("l/f")+" "+styleMuted.Render("logs/follow"),
+			styleKey.Render("c")+" "+styleMuted.Render("copy"),
+		)
+	default:
+		items = append(items, styleKey.Render("n")+" "+styleMuted.Render("net-check"))
+	}
+	pauseLabel := "pause"
+	if m.autoRefreshPaused {
+		pauseLabel = "resume"
 	}
 	items = append(items,
+		styleKey.Render("p")+" "+styleMuted.Render(pauseLabel),
 		styleKey.Render("r")+" "+styleMuted.Render("sync"),
 		styleKey.Render("?")+" "+styleMuted.Render("help"),
 		styleKey.Render("q")+" "+styleMuted.Render("quit"),
@@ -226,16 +257,20 @@ func (m *Model) renderFooter(width int) string {
 	line := strings.Join(items, "  ")
 	if lipgloss.Width(line) > width {
 		compact := styleKey.Render("1-5") + " tabs " + styleKey.Render("j/k") + " mv " +
-			styleKey.Render("enter") + " info " + styleKey.Render("/") + " flt " +
-			styleKey.Render("x") + " act"
-		if m.activeTab == TabContainers {
-			compact += " " + styleKey.Render("l") + " logs"
-		} else if m.activeTab == TabTunnels || m.activeTab == TabNetwork {
-			compact += " " + styleKey.Render("a") + " all"
+			styleKey.Render("/") + " flt " + styleKey.Render("x") + " act"
+		switch m.activeTab {
+		case TabPorts:
+			compact += " " + styleKey.Render("o") + " open " + styleKey.Render("c") + " copy"
+		case TabTunnels:
+			compact += " " + styleKey.Render("o") + " open " + styleKey.Render("c") + " copy " + styleKey.Render("a") + " all"
+		case TabNetwork:
+			compact += " " + styleKey.Render("n") + " chk " + styleKey.Render("c") + " copy " + styleKey.Render("a") + " all"
+		case TabContainers:
+			compact += " " + styleKey.Render("l/f") + " logs " + styleKey.Render("c") + " copy"
 		}
-		compact += " " + styleKey.Render("?") + " help " + styleKey.Render("q") + " quit"
+		compact += " " + styleKey.Render("p") + " " + pauseLabel + " " + styleKey.Render("?") + " help " + styleKey.Render("q") + " quit"
 		if lipgloss.Width(compact) > width {
-			return styleMuted.Render(truncatePlain("1-5 tabs | j/k | enter | / | x | ? | q", width))
+			return styleMuted.Render(truncatePlain("1-5 tabs | j/k | x | o/c/n | p | ? | q", width))
 		}
 		return compact
 	}
@@ -357,15 +392,16 @@ func (m *Model) renderPorts(width, bodyHeight int) string {
 		return meta + "\n\n" + styleMuted.Render("  No matching listening ports.")
 	}
 
-	// Responsive column allocation: PORT(6) PID(7) PROCESS(flex) SERVICE(10) PROJECT(flex) FLAG(10)
+	// Responsive column allocation: PORT(6) PROTO(5) PID(7) PROCESS(flex) SERVICE(10) PROJECT(flex) FLAG(10)
 	colPort := 6
+	colProto := 5
 	colPID := 7
 	colFlag := 10
 	colSvc := 10
-	if width < 72 {
+	if width < 76 {
 		colSvc = 0
 	}
-	fixed := 2 + colPort + 1 + colPID + 1 + colFlag + 3
+	fixed := 2 + colPort + 1 + colProto + 1 + colPID + 1 + colFlag + 3
 	if colSvc > 0 {
 		fixed += colSvc + 1
 	}
@@ -377,7 +413,12 @@ func (m *Model) renderPorts(width, bodyHeight int) string {
 	colProj := rem - colProc
 
 	var headerCells []string
-	headerCells = append(headerCells, "  "+truncateCell("PORT", colPort), truncateCell("PID", colPID), truncateCell("PROCESS", colProc))
+	headerCells = append(headerCells,
+		"  "+truncateCell("PORT", colPort),
+		truncateCell("PROTO", colProto),
+		truncateCell("PID", colPID),
+		truncateCell("PROCESS", colProc),
+	)
 	if colSvc > 0 {
 		headerCells = append(headerCells, truncateCell("SERVICE", colSvc))
 	}
@@ -404,6 +445,10 @@ func (m *Model) renderPorts(width, bodyHeight int) string {
 		if i == cursor {
 			prefix = "▸ "
 		}
+		proto := strings.ToUpper(strings.TrimSpace(e.Protocol))
+		if proto == "" {
+			proto = "TCP"
+		}
 		proj := e.GitRepo
 		if proj == "" {
 			proj = e.Project
@@ -422,6 +467,7 @@ func (m *Model) renderPorts(width, bodyHeight int) string {
 
 		cells := []string{
 			prefix + truncateCell(fmt.Sprintf("%d", e.Port), colPort),
+			truncateCell(proto, colProto),
 			truncateCell(fmt.Sprintf("%d", e.PID), colPID),
 			truncateCell(e.ProcessName, colProc),
 		}
@@ -815,7 +861,11 @@ func (m *Model) renderHelpOverlay(width, height int) string {
 		{"enter", "Toggle detail drawer (argv, CWD, PPID, forwards, ports)"},
 		{"/", "Live substring filter (Enter apply, Esc clear)"},
 		{"a", "Toggle plain SSH hosts (Tunnels) or mDNS/ARPA (Network)"},
-		{"l", "Preview container logs (Containers) or next tab"},
+		{"o", "Open http://localhost:<port> in browser (Ports / Tunnels)"},
+		{"c", "Copy URL/PID, DNS flush cmd, or container/service to clipboard"},
+		{"n", "Inline net check (TCP host:port reachability & latency probe)"},
+		{"l / f", "Container logs preview (l) or live follow `docker logs -f` (f)"},
+		{"p", "Pause / resume 3s auto-refresh ticker"},
 		{"r", "Refresh all domains asynchronously"},
 		{"x", "Contextual safe action ([y] confirm, [N/Enter/Esc] cancel):"},
 		{"  Ports", "SIGTERM kill (press f for two-step SIGKILL; protected blocked)"},
@@ -823,7 +873,7 @@ func (m *Model) renderHelpOverlay(width, height int) string {
 		{"  Network", "Flush/preview macOS DNS cache"},
 		{"  Containers", "Start/stop/restart container or Homebrew service"},
 		{"?", "Toggle this help overlay"},
-		{"q / ctrl+c", "Exit cleanly (cancels in-flight commands)"},
+		{"q / ctrl+c", "Exit cleanly (cancels in-flight commands & log streams)"},
 	}
 
 	keyCol := 16
@@ -883,13 +933,21 @@ func (m *Model) logsViewportHeight() int {
 }
 
 func (m *Model) renderLogsOverlay(width, height int) string {
-	title := styleBrand.Render("Container Logs") + " " + styleText.Bold(true).Render(m.logsTarget) + " " + styleMuted.Render("(tail 100)")
-	status := ""
-	if m.logsLoading {
-		status = stylePillWarn.Render("loading…")
-	} else if len(m.logsLines) > 0 {
-		status = styleMuted.Render(fmt.Sprintf("%d lines", len(m.logsLines)))
+	modeLabel := "(tail 100)"
+	if m.logsFollowing {
+		modeLabel = "(follow -f)"
 	}
+	title := styleBrand.Render("Container Logs") + " " + styleText.Bold(true).Render(m.logsTarget) + " " + styleMuted.Render(modeLabel)
+	var statusParts []string
+	if m.logsFollowing {
+		statusParts = append(statusParts, stylePillOK.Render("● LIVE"))
+	}
+	if m.logsLoading && len(m.logsLines) == 0 {
+		statusParts = append(statusParts, stylePillWarn.Render("loading…"))
+	} else if len(m.logsLines) > 0 {
+		statusParts = append(statusParts, styleMuted.Render(fmt.Sprintf("%d lines", len(m.logsLines))))
+	}
+	status := strings.Join(statusParts, " ")
 	gap := width - lipgloss.Width(title) - lipgloss.Width(status)
 	if gap < 1 {
 		gap = 1
@@ -903,8 +961,12 @@ func (m *Model) renderLogsOverlay(width, height int) string {
 
 	var bodyLines []string
 	switch {
-	case m.logsLoading:
-		bodyLines = []string{styleMuted.Render(fmt.Sprintf("  Fetching logs for container %q…", m.logsTarget))}
+	case m.logsLoading && len(m.logsLines) == 0:
+		if m.logsFollowing {
+			bodyLines = []string{styleMuted.Render(fmt.Sprintf("  Streaming live logs for container %q…", m.logsTarget))}
+		} else {
+			bodyLines = []string{styleMuted.Render(fmt.Sprintf("  Fetching logs for container %q…", m.logsTarget))}
+		}
 	case m.logsErr != "":
 		bodyLines = []string{styleNoticeErr.Render("  " + truncatePlain(m.logsErr, width-2))}
 	case len(m.logsLines) == 0:
@@ -929,12 +991,17 @@ func (m *Model) renderLogsOverlay(width, height int) string {
 		bodyLines = append(bodyLines, "")
 	}
 
-	footer := styleKey.Render("j/k") + " " + styleMuted.Render("scroll") + "  " +
+	followHint := "follow"
+	if m.logsFollowing {
+		followHint = "stop follow"
+	}
+	footer := styleKey.Render("f") + " " + styleMuted.Render(followHint) + "  " +
+		styleKey.Render("j/k") + " " + styleMuted.Render("scroll") + "  " +
 		styleKey.Render("g/G") + " " + styleMuted.Render("top/bottom") + "  " +
 		styleKey.Render("r") + " " + styleMuted.Render("refresh") + "  " +
 		styleKey.Render("esc/q/l") + " " + styleMuted.Render("close")
 	if lipgloss.Width(footer) > width {
-		footer = styleMuted.Render(truncatePlain("j/k scroll | g/G top/end | r refresh | esc/q close", width))
+		footer = styleMuted.Render(truncatePlain("f "+followHint+" | j/k scroll | g/G | r | esc/q close", width))
 	}
 
 	return strings.Join([]string{
@@ -944,6 +1011,72 @@ func (m *Model) renderLogsOverlay(width, height int) string {
 		horizontalRule(width),
 		footer,
 	}, "\n")
+}
+
+func (m *Model) renderNetCheckOverlay(width, height int) string {
+	boxW := width - 4
+	if boxW > 78 {
+		boxW = 78
+	}
+	if boxW < 36 {
+		boxW = 36
+	}
+	innerW := boxW - 4
+	if innerW < 24 {
+		innerW = 24
+	}
+
+	inputDisplay := m.netCheckInput + "▌"
+	if m.netCheckInput == "" {
+		inputDisplay = "▌ " + styleMuted.Render("("+defaultNetCheckTarget+")")
+	}
+
+	rows := []string{
+		styleBrand.Render(truncatePlain("macops — Inline Net Check (TCP Probe)", innerW)),
+		styleKey.Render("Target:") + " " + styleText.Render(inputDisplay),
+	}
+
+	if m.netCheckLoading {
+		rows = append(rows, stylePillWarn.Render(truncatePlain("Probing "+m.netCheckInput+"…", innerW)))
+	} else if m.netCheckErr != "" {
+		rows = append(rows, styleNoticeErr.Render(truncatePlain("✗ "+m.netCheckErr, innerW)))
+	} else {
+		rows = append(rows, styleMuted.Render(truncatePlain("Type host:port and press Enter to probe.", innerW)))
+	}
+
+	rows = append(rows, horizontalRule(innerW))
+
+	maxResults := height - 10
+	if maxResults < 2 {
+		maxResults = 2
+	}
+	if len(m.netCheckResults) == 0 {
+		rows = append(rows, styleMuted.Render("  No checks run yet."))
+	} else {
+		limit := len(m.netCheckResults)
+		if limit > maxResults {
+			limit = maxResults
+		}
+		for i := 0; i < limit; i++ {
+			rec := m.netCheckResults[i]
+			if rec.res.Reachable {
+				rows = append(rows, stylePillOK.Render("[REACHABLE]  ")+" "+
+					styleText.Render(truncatePlain(fmt.Sprintf("%s (%dms)", rec.res.Target, rec.res.LatencyMs), innerW-15)))
+			} else {
+				detail := fmt.Sprintf("%s (%dms)", rec.res.Target, rec.res.LatencyMs)
+				if rec.res.Error != "" {
+					detail += " — " + rec.res.Error
+				}
+				rows = append(rows, styleNoticeErr.Render("[UNREACHABLE]")+" "+
+					styleText.Render(truncatePlain(detail, innerW-15)))
+			}
+		}
+	}
+
+	rows = append(rows, styleMuted.Render(truncatePlain("[enter] probe  [backspace] edit  [esc] close", innerW)))
+
+	box := styleHelpBox.Width(boxW).Render(strings.Join(rows, "\n"))
+	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
 }
 
 func renderMetaLine(prefix, note, warn string, width int) string {

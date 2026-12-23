@@ -147,7 +147,7 @@ func TestParsePSDetailsAndCWD(t *testing.T) {
 
 func TestList_EmptyListenersExitCode1(t *testing.T) {
 	mock := execx.NewMockRunner()
-	mock.Stub("lsof", []string{"-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcuLnPT"},
+	mock.Stub("lsof", []string{"-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP", "-F", "pcuLnPT"},
 		execx.Result{Stdout: "", Stderr: "", ExitCode: 1},
 		&execx.ExecError{Name: "lsof", ExitCode: 1, Err: errors.New("exit status 1")},
 	)
@@ -216,7 +216,7 @@ func TestList_FullEnrichmentAndHeuristics(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(gitConfigPath, 0o644) })
 
 	mock := execx.NewMockRunner()
-	mock.Stub("lsof", []string{"-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcuLnPT"}, execx.Result{
+	mock.Stub("lsof", []string{"-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP", "-F", "pcuLnPT"}, execx.Result{
 		Stdout: strings.Join([]string{
 			"p1106",
 			"cControlCenter",
@@ -311,7 +311,7 @@ func TestList_FullEnrichmentAndHeuristics(t *testing.T) {
 func TestList_LsofErrors(t *testing.T) {
 	t.Run("lsof not found", func(t *testing.T) {
 		mock := execx.NewMockRunner()
-		mock.Stub("lsof", []string{"-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcuLnPT"},
+		mock.Stub("lsof", []string{"-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP", "-F", "pcuLnPT"},
 			execx.Result{ExitCode: -1},
 			&execx.ExecError{Name: "lsof", ExitCode: -1, Err: execx.ErrCommandNotFound},
 		)
@@ -330,7 +330,7 @@ func TestList_LsofErrors(t *testing.T) {
 
 	t.Run("lsof timeout", func(t *testing.T) {
 		mock := execx.NewMockRunner()
-		mock.Stub("lsof", []string{"-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcuLnPT"},
+		mock.Stub("lsof", []string{"-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP", "-F", "pcuLnPT"},
 			execx.Result{ExitCode: -1},
 			&execx.ExecError{Name: "lsof", ExitCode: -1, Err: execx.ErrTimeout},
 		)
@@ -346,7 +346,7 @@ func TestList_LsofErrors(t *testing.T) {
 
 	t.Run("ps enrichment failure degrades gracefully", func(t *testing.T) {
 		mock := execx.NewMockRunner()
-		mock.Stub("lsof", []string{"-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcuLnPT"}, execx.Result{
+		mock.Stub("lsof", []string{"-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP", "-F", "pcuLnPT"}, execx.Result{
 			Stdout: "p1234\ncnode\nLalice\nf5\nPTCP\nn127.0.0.1:8080\nTST=LISTEN\n",
 		}, nil)
 		mock.Stub("ps", []string{"-ww", "-o", "pid=,ppid=,user=,etime=,args=", "-p", "1234"},
@@ -754,4 +754,105 @@ func TestKill_SignalsAndDryRun(t *testing.T) {
 			t.Fatalf("expected ErrNotFound, got %v", err)
 		}
 	})
+}
+
+func TestParseLsofListen_TCPAndUDP(t *testing.T) {
+	raw := strings.Join([]string{
+		"p500",
+		"cdnsmasq",
+		"u0",
+		"Lroot",
+		"f4",
+		"PTCP",
+		"n127.0.0.1:53",
+		"TST=LISTEN",
+		"f5",
+		"PUDP",
+		"n127.0.0.1:53", // same port as TCP -> kept because protocol differs
+		"f6",
+		"PUDP",
+		"n127.0.0.1:53", // duplicate UDP socket -> deduplicated
+		"f7",
+		"PUDP",
+		"n*:*", // unbound UDP -> skipped
+		"f8",
+		"PUDP",
+		"n198.18.0.1:52132->198.18.1.47:443", // connected UDP -> skipped
+		"p700",
+		"cmDNSResponder",
+		"u65",
+		"L_mdnsresponder",
+		"f10",
+		"PUDP",
+		"n*:5353",
+		"f11",
+		"PUDP",
+		"n[::]:5353",
+		"p800",
+		"cnode",
+		"u502",
+		"Lalice",
+		"f20",
+		"PTCP",
+		"n127.0.0.1:3000",
+		"TST=ESTABLISHED", // non-LISTEN TCP -> skipped
+	}, "\n")
+
+	sockets := parseLsofListen(raw)
+	if len(sockets) != 4 {
+		t.Fatalf("expected 4 sockets (1 TCP + 3 UDP), got %d: %+v", len(sockets), sockets)
+	}
+	if sockets[0].Protocol != "tcp" || sockets[0].Port != 53 {
+		t.Errorf("sockets[0] = %+v, want tcp:53", sockets[0])
+	}
+	if sockets[1].Protocol != "udp" || sockets[1].Port != 53 {
+		t.Errorf("sockets[1] = %+v, want udp:53", sockets[1])
+	}
+	if sockets[2].Protocol != "udp" || sockets[2].Address != "*" || sockets[2].Port != 5353 {
+		t.Errorf("sockets[2] = %+v, want udp *:5353", sockets[2])
+	}
+	if sockets[3].Protocol != "udp" || sockets[3].Address != "::" || sockets[3].Port != 5353 {
+		t.Errorf("sockets[3] = %+v, want udp [::]:5353", sockets[3])
+	}
+}
+
+func TestList_TCPAndUDPProtocolsAndJSON(t *testing.T) {
+	mock := execx.NewMockRunner()
+	mock.Stub("lsof", []string{"-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP", "-F", "pcuLnPT"}, execx.Result{
+		Stdout: strings.Join([]string{
+			"p1001",
+			"cdnsmasq",
+			"Lalice",
+			"f4",
+			"PUDP",
+			"n127.0.0.1:5353",
+			"f5",
+			"PTCP",
+			"n127.0.0.1:5353",
+			"TST=LISTEN",
+		}, "\n"),
+	}, nil)
+	mock.Stub("ps", []string{"-ww", "-o", "pid=,ppid=,user=,etime=,args=", "-p", "1001"}, execx.Result{
+		Stdout: "1001 1 alice 00:10 /opt/homebrew/sbin/dnsmasq\n",
+	}, nil)
+	mock.Stub("lsof", []string{"-a", "-d", "cwd", "-F", "pn", "-p", "1001"}, execx.Result{Stdout: ""}, nil)
+
+	p := newTestProvider(mock, 502, 9999, "/Users/alice")
+	snap, err := p.List(context.Background())
+	if err != nil {
+		t.Fatalf("List failed: %v", err)
+	}
+	if len(snap.Entries) != 2 {
+		t.Fatalf("expected 2 entries (TCP + UDP on 5353), got %d: %+v", len(snap.Entries), snap.Entries)
+	}
+	if snap.Entries[0].Protocol != "tcp" || snap.Entries[1].Protocol != "udp" {
+		t.Fatalf("expected sorted tcp then udp, got %q and %q", snap.Entries[0].Protocol, snap.Entries[1].Protocol)
+	}
+	rawJSON, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if !strings.Contains(string(rawJSON), `"protocol":"tcp"`) || !strings.Contains(string(rawJSON), `"protocol":"udp"`) {
+		t.Fatalf("JSON missing tcp/udp protocol fields: %s", string(rawJSON))
+	}
 }

@@ -51,7 +51,7 @@ func NewProvider(runner execx.Runner) *Provider {
 	}
 }
 
-// List inspects local listening TCP sockets, enriches owning process metadata,
+// List inspects local listening TCP and bound UDP sockets, enriches owning process metadata,
 // detects Git repositories, Docker Compose files, and common developer services.
 func (p *Provider) List(ctx context.Context) (model.PortsSnapshot, error) {
 	if ctx == nil {
@@ -71,7 +71,7 @@ func (p *Provider) List(ctx context.Context) (model.PortsSnapshot, error) {
 
 	res, err := p.runner.Run(ctx, execx.Command{
 		Name: "lsof",
-		Args: []string{"-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcuLnPT"},
+		Args: []string{"-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP", "-F", "pcuLnPT"},
 	})
 	if err != nil {
 		if errors.Is(err, execx.ErrCanceled) || errors.Is(err, execx.ErrTimeout) {

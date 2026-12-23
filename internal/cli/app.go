@@ -18,6 +18,7 @@ import (
 // TUIConfig carries runtime configuration when launching the interactive TUI.
 type TUIConfig struct {
 	Providers model.Providers
+	Runner    execx.Runner
 	Version   string
 	DryRun    bool
 	Timeout   time.Duration
@@ -26,6 +27,7 @@ type TUIConfig struct {
 // App is the top-level CLI dispatcher for macops.
 type App struct {
 	Providers      model.Providers
+	Runner         execx.Runner
 	Version        string
 	DefaultTimeout time.Duration
 	Stdout         io.Writer
@@ -165,6 +167,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		if !opts.JSON && a.isTTY() && a.RunTUI != nil {
 			if err := a.RunTUI(ctx, TUIConfig{
 				Providers: a.Providers,
+				Runner:    a.Runner,
 				Version:   a.versionString(),
 				DryRun:    opts.DryRun,
 				Timeout:   opts.Timeout,
@@ -377,7 +380,7 @@ Global Flags:
   macops ports kill <pid> [--force] [--dry-run] [flags]
 
 Subcommands:
-  list [query]         List listening TCP ports and owning processes (default)
+  list [query]         List listening TCP & UDP ports and owning processes (default)
   <port|query>         Quick-filter listening ports by port/PID or substring
   kill <pid>           Safely terminate a process (SIGTERM; --force for SIGKILL)
 

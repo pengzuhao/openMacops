@@ -191,3 +191,101 @@ func TestMockRunnerConcurrentAndPrecedence(t *testing.T) {
 		t.Fatalf("calls count = %d, want 24", got)
 	}
 }
+
+func TestOSRunnerStreamLinesAndCancel(t *testing.T) {
+	r := NewOSRunner(2 * time.Second)
+
+	t.Run("streams merged stdout and stderr lines", func(t *testing.T) {
+		var lines []string
+		err := r.Stream(context.Background(), Command{
+			Name: "/bin/sh",
+			Args: []string{"-c", "echo alpha; echo beta >&2; echo gamma"},
+		}, func(line string) {
+			lines = append(lines, line)
+		})
+		if err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+		if len(lines) != 3 {
+			t.Fatalf("expected 3 streamed lines, got %d: %v", len(lines), lines)
+		}
+		joined := strings.Join(lines, ",")
+		for _, want := range []string{"alpha", "beta", "gamma"} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("missing line %q in %v", want, lines)
+			}
+		}
+	})
+
+	t.Run("canceling context terminates process group promptly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		ready := make(chan struct{})
+		var once sync.Once
+		start := time.Now()
+		err := r.Stream(ctx, Command{
+			Name: "/bin/sh",
+			Args: []string{"-c", "echo ready; sleep 30"},
+		}, func(line string) {
+			if line == "ready" {
+				once.Do(func() {
+					close(ready)
+					cancel()
+				})
+			}
+		})
+		elapsed := time.Since(start)
+
+		select {
+		case <-ready:
+		default:
+			t.Fatal("expected ready line before cancellation")
+		}
+		if !errors.Is(err, ErrCanceled) {
+			t.Fatalf("expected ErrCanceled, got %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("Stream cancel took too long: %v", elapsed)
+		}
+	})
+
+	t.Run("empty and nonexistent commands", func(t *testing.T) {
+		if err := r.Stream(context.Background(), Command{}, nil); !errors.Is(err, ErrEmptyCommand) {
+			t.Fatalf("expected ErrEmptyCommand, got %v", err)
+		}
+		if err := r.Stream(context.Background(), Command{Name: "macops_missing_stream_bin_xyz"}, nil); !errors.Is(err, ErrCommandNotFound) {
+			t.Fatalf("expected ErrCommandNotFound, got %v", err)
+		}
+	})
+}
+
+func TestMockRunnerStream(t *testing.T) {
+	m := NewMockRunner().
+		Stub("docker", []string{"logs", "-f", "--tail", "10", "web"}, Result{Stdout: "a\nb\n", Stderr: "c\n"}, nil).
+		HandleStream("custom", func(_ context.Context, _ Command, onLine func(string)) error {
+			onLine("stream-1")
+			onLine("stream-2")
+			return nil
+		})
+
+	var fallbackLines []string
+	if err := m.Stream(context.Background(), Command{Name: "docker", Args: []string{"logs", "-f", "--tail", "10", "web"}}, func(l string) {
+		fallbackLines = append(fallbackLines, l)
+	}); err != nil {
+		t.Fatalf("fallback Stream error: %v", err)
+	}
+	if strings.Join(fallbackLines, ",") != "a,b,c" {
+		t.Fatalf("fallbackLines = %v, want [a b c]", fallbackLines)
+	}
+
+	var customLines []string
+	if err := m.Stream(context.Background(), Command{Name: "custom"}, func(l string) {
+		customLines = append(customLines, l)
+	}); err != nil {
+		t.Fatalf("custom Stream error: %v", err)
+	}
+	if strings.Join(customLines, ",") != "stream-1,stream-2" {
+		t.Fatalf("customLines = %v, want [stream-1 stream-2]", customLines)
+	}
+}
