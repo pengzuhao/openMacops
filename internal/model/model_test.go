@@ -44,7 +44,7 @@ func TestValidatePortAndArgToken(t *testing.T) {
 		t.Fatalf("port 5432: unexpected error %v", err)
 	}
 
-	for _, bad := range []string{"", "   ", "-rf", "--force", "foo\nbar", "abc\x00def"} {
+	for _, bad := range []string{"", "   ", "-rf", "--force", "foo\nbar", "abc\x00def", "foo\n", "\rfoo", "\tfoo"} {
 		if err := ValidateArgToken(bad); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("ValidateArgToken(%q): got %v, want ErrInvalidInput", bad, err)
 		}
@@ -67,10 +67,13 @@ func TestSanitizeProxyAndEnv(t *testing.T) {
 		{"ALL_PROXY", "socks5://127.0.0.1:7890", "socks5://127.0.0.1:7890"},
 		{"HTTP_PROXY", "alice:s3cr3t@proxy.local:3128", "***@proxy.local:3128"},
 		{"HTTP_PROXY", "http://alice:p@ss@proxy.local:3128/sub", "http://***@proxy.local:3128/sub"},
+		{"HTTPS_PROXY", "https://proxy.corp/pac?env=prod&token=topsecret123#access_token=fragsecret", "https://proxy.corp/pac?env=prod&token=%2A%2A%2A#***"},
 		{"NO_PROXY", "localhost,127.0.0.1,.corp.local", "localhost,127.0.0.1,.corp.local"},
 		{"API_TOKEN", "ghp_secretvalue", "***"},
 		{"DB_PASSWORD", "hunter2", "***"},
 		{"CUSTOM_KEY", "abc123", "***"},
+		{"AUTH_HEADER", "Bearer xyz", "***"},
+		{"SESSION_COOKIE", "sid=secret", "***"},
 	}
 
 	for _, tc := range cases {
@@ -78,7 +81,7 @@ func TestSanitizeProxyAndEnv(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("SanitizeEnvValue(%q, %q) = %q, want %q", tc.key, tc.in, got, tc.want)
 		}
-		if strings.Contains(got, "supersecret") || strings.Contains(got, "s3cr3t") || strings.Contains(got, "hunter2") {
+		if strings.Contains(got, "supersecret") || strings.Contains(got, "s3cr3t") || strings.Contains(got, "hunter2") || strings.Contains(got, "topsecret123") || strings.Contains(got, "fragsecret") {
 			t.Errorf("secret leaked in SanitizeEnvValue(%q): %q", tc.key, got)
 		}
 	}

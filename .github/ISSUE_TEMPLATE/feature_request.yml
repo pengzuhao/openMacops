@@ -1,0 +1,54 @@
+name: Feature Request
+description: Propose a new capability, domain inspector, CLI flag, or TUI improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **macops**! Keep in mind our core principles:
+        zero-daemon, zero-`sudo`-by-default, zero SSH private key reads, and stdlib-only domain packages.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target Area
+      options:
+        - Ports (internal/ports)
+        - Tunnels (internal/tunnels)
+        - Network (internal/netinfo)
+        - Containers & Homebrew Services (internal/docker)
+        - Interactive TUI (internal/tui)
+        - CLI / JSON / AI-Agent Automation (internal/cli)
+        - Packaging / Homebrew / Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What real-world macOS developer or DevOps workflow pain point does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the expected CLI subcommand/flags, `--json` schema, or TUI keybinding/behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: safety
+    attributes:
+      label: Safety & Permission Considerations
+      description: Does this mutate host state? How should `--dry-run`, confirmation prompts, or graceful degradation work when a tool/runtime is absent?
+      placeholder: "e.g. Read-only inspection via execx.Runner; degrades to StatusUnavailable if binary is missing."
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any existing macOS CLI workarounds or alternative designs you considered.

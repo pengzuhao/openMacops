@@ -232,7 +232,10 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.showHelp = false
 			m.helpScroll = 0
 		case "j", "down":
-			m.helpScroll++
+			maxScroll := m.maxHelpScroll()
+			if m.helpScroll < maxScroll {
+				m.helpScroll++
+			}
 		case "k", "up":
 			if m.helpScroll > 0 {
 				m.helpScroll--
@@ -402,18 +405,22 @@ func (m *Model) openContainerLogs(follow bool) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
+	target := strings.TrimSpace(row.container.Name)
+	if target == "" {
+		target = strings.TrimSpace(row.container.ID)
+	}
 	m.showLogs = true
-	m.logsTarget = row.container.Name
+	m.logsTarget = target
 	m.logsErr = ""
 	m.logsScroll = 0
 	if follow {
-		return m, m.startLogStreamCmd(row.container.Name, 100)
+		return m, m.startLogStreamCmd(target, 100)
 	}
 	m.stopLogStream()
 	m.logsLoading = true
 	m.logsLines = nil
 	m.logsAutoScroll = true
-	return m, m.fetchContainerLogsCmd(row.container.Name, 100)
+	return m, m.fetchContainerLogsCmd(target, 100)
 }
 
 func (m *Model) handleLogsKey(key string) (tea.Model, tea.Cmd) {
@@ -861,17 +868,21 @@ func (m *Model) beginContextualAction() {
 				prompt:      prompt,
 			}
 		} else {
+			target := strings.TrimSpace(row.container.Name)
+			if target == "" {
+				target = strings.TrimSpace(row.container.ID)
+			}
 			running := strings.EqualFold(row.container.State, "running")
 			act := model.ActionStart
-			prompt := fmt.Sprintf("%sStart container %q?  [y] start  [N/Enter/Esc] cancel", prefix, row.container.Name)
+			prompt := fmt.Sprintf("%sStart container %q?  [y] start  [N/Enter/Esc] cancel", prefix, target)
 			if running {
 				act = model.ActionStop
-				prompt = fmt.Sprintf("%sContainer %q is running.  [y] stop  [r] restart  [N/Enter/Esc] cancel", prefix, row.container.Name)
+				prompt = fmt.Sprintf("%sContainer %q is running.  [y] stop  [r] restart  [N/Enter/Esc] cancel", prefix, target)
 			}
 			m.confirm = &pendingConfirm{
 				kind:        confirmContainerAction,
-				targetLabel: row.container.Name,
-				name:        row.container.Name,
+				targetLabel: target,
+				name:        target,
 				action:      act,
 				allowSecond: running,
 				prompt:      prompt,

@@ -1,0 +1,136 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "macops Core Workflow",
+    "output": "macops-workflow.html",
+    "quality_profile": "showcase",
+    "locale": "en"
+  },
+  "lanes": [
+    { "id": "ui", "label": "CLI & TUI" },
+    { "id": "domain", "label": "Safety & Providers" },
+    { "id": "exec", "label": "OSRunner & macOS" },
+    { "id": "guard", "label": "Policy & Dry-Run", "variant": "exception" }
+  ],
+  "phases": [
+    { "id": "phase_intake", "label": "Invoke & Gate", "fromCol": 0, "toCol": 1 },
+    { "id": "phase_collect", "label": "Collect & Execute", "fromCol": 2, "toCol": 3, "variant": "emphasis" },
+    { "id": "phase_deliver", "label": "Degrade & Render", "fromCol": 4, "toCol": 5, "variant": "dashed" }
+  ],
+  "groups": [
+    { "id": "domain_layer", "label": "Zero-dep stdlib providers", "lane": "domain", "fromCol": 1, "toCol": 3, "variant": "emphasis" },
+    { "id": "exec_layer", "label": "Isolated process execution", "lane": "exec", "fromCol": 3, "toCol": 4, "variant": "security" }
+  ],
+  "mainPath": ["entry", "safety", "providers", "runner", "host", "output"],
+  "nodes": [
+    {
+      "id": "entry",
+      "lane": "ui",
+      "col": 0,
+      "type": "frontend",
+      "label": "CLI / TUI Entry",
+      "sublabel": "TTY TUI or --json",
+      "width": 148
+    },
+    {
+      "id": "safety",
+      "lane": "domain",
+      "col": 1,
+      "type": "security",
+      "label": "Safety Guardrails",
+      "sublabel": "PID, token, dry-run",
+      "width": 148
+    },
+    {
+      "id": "blocked",
+      "lane": "guard",
+      "col": 1,
+      "type": "security",
+      "label": "Dry-Run / Refused",
+      "sublabel": "preview or err code",
+      "width": 148
+    },
+    {
+      "id": "providers",
+      "lane": "domain",
+      "col": 2,
+      "type": "backend",
+      "label": "Domain Providers",
+      "sublabel": "4 concurrent domains",
+      "width": 148
+    },
+    {
+      "id": "local_meta",
+      "lane": "domain",
+      "col": 3,
+      "type": "database",
+      "label": "Config & Redact",
+      "sublabel": "ssh meta, /etc/hosts",
+      "width": 148
+    },
+    {
+      "id": "runner",
+      "lane": "exec",
+      "col": 3,
+      "type": "security",
+      "label": "execx.OSRunner",
+      "sublabel": "argv, Setpgid, 4 MiB",
+      "width": 148
+    },
+    {
+      "id": "host",
+      "lane": "exec",
+      "col": 4,
+      "type": "external",
+      "label": "macOS Host CLIs",
+      "sublabel": "lsof, ssh, docker",
+      "width": 148
+    },
+    {
+      "id": "output",
+      "lane": "ui",
+      "col": 5,
+      "type": "frontend",
+      "label": "TUI / JSON Output",
+      "sublabel": "[] safe, exit 0/1/2",
+      "width": 148
+    }
+  ],
+  "edges": [
+    { "id": "entry-safety", "from": "entry", "to": "safety", "label": "parse & route", "variant": "emphasis", "role": "main" },
+    { "id": "safety-blocked", "from": "safety", "to": "blocked", "label": "refuse/preview", "variant": "security", "role": "error" },
+    { "id": "safety-providers", "from": "safety", "to": "providers", "label": "validated", "variant": "emphasis", "role": "main" },
+    { "id": "providers-local", "from": "providers", "to": "local_meta", "label": "read-only", "variant": "dashed", "role": "branch" },
+    { "id": "providers-runner", "from": "providers", "to": "runner", "label": "argv cmd", "variant": "emphasis", "role": "main" },
+    { "id": "runner-host", "from": "runner", "to": "host", "label": "no sh -c", "variant": "security", "role": "main" },
+    { "id": "local-output", "from": "local_meta", "to": "output", "label": "redacted", "variant": "dashed", "role": "return", "fromSide": "top", "toSide": "left" },
+    { "id": "host-output", "from": "host", "to": "output", "label": "snapshot", "variant": "emphasis", "role": "main", "fromSide": "right", "toSide": "bottom" }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Dual-Mode Runtime",
+      "items": [
+        "TTY launches 5-tab Bubble Tea TUI; non-TTY or --json emits deterministic CLI output",
+        "CollectStatus runs all 4 providers concurrently with graceful per-domain degradation"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Safety Before Side Effects",
+      "items": [
+        "CheckKillSafety blocks PID <= 1, self PID, and 28 macOS daemons before any signal",
+        "ValidateArgToken blocks leading '-' injection; --dry-run previews without executing"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Isolated OS Execution",
+      "items": [
+        "execx.OSRunner is the sole os/exec site: explicit argv, timeout, Setpgid, 4 MiB cap",
+        "Zero private-key reads; proxy URLs and secret env vars are redacted before rendering"
+      ]
+    }
+  ]
+}

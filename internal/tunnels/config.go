@@ -3,6 +3,7 @@ package tunnels
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,7 +13,10 @@ import (
 	"github.com/penghao/macops/internal/model"
 )
 
-const maxIncludeDepth = 3
+const (
+	maxIncludeDepth       = 3
+	maxSSHConfigFileBytes = 2 << 20 // 2 MiB safety cap per parsed ssh config file
+)
 
 var keyLikeExtensions = map[string]struct{}{
 	".pem":  {},
@@ -39,6 +43,9 @@ var keyLikeExactNames = map[string]struct{}{
 	"identity":         {},
 	"privkey":          {},
 	"private_key":      {},
+	".env":             {},
+	".netrc":           {},
+	"credentials":      {},
 }
 
 // isKeyLikeFile returns true when path looks like a private/public key, certificate,
@@ -134,6 +141,14 @@ func (s *configParserState) parseFile(path string, depth int, isRoot bool) error
 	if info.IsDir() {
 		return nil
 	}
+	if !info.Mode().IsRegular() {
+		s.warnings = append(s.warnings, fmt.Sprintf("skipped non-regular ssh config %q", filepath.Base(cleanPath)))
+		return nil
+	}
+	if info.Size() > maxSSHConfigFileBytes {
+		s.warnings = append(s.warnings, fmt.Sprintf("skipped oversized ssh config %q (%d bytes)", filepath.Base(cleanPath), info.Size()))
+		return nil
+	}
 
 	s.visited[visitKey] = struct{}{}
 
@@ -149,7 +164,7 @@ func (s *configParserState) parseFile(path string, depth int, isRoot bool) error
 
 	var current []*model.SSHHostConfig
 
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(io.LimitReader(f, maxSSHConfigFileBytes))
 	// Allow long lines without failing on typical ssh configs.
 	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
 
@@ -606,7 +621,7 @@ func formatForwardFlag(spec model.ForwardSpec) (string, string, error) {
 	}
 	bindAddr := strings.TrimSpace(spec.BindAddr)
 	if bindAddr != "" {
-		if err := validateHostToken(bindAddr); err != nil {
+		if err := validateForwardHost(bindAddr, true); err != nil {
 			return "", "", err
 		}
 	}
@@ -632,7 +647,7 @@ func formatForwardFlag(spec model.ForwardSpec) (string, string, error) {
 			return "", "", err
 		}
 		targetHost := strings.TrimSpace(spec.TargetHost)
-		if err := validateHostToken(targetHost); err != nil {
+		if err := validateForwardHost(targetHost, false); err != nil {
 			return "", "", err
 		}
 		flag := "-L"
@@ -652,6 +667,41 @@ func validateHostToken(val string) error {
 	}
 	if strings.ContainsAny(val, " \t\r\n") {
 		return fmt.Errorf("%w: value %q must not contain whitespace", model.ErrInvalidInput, val)
+	}
+	return nil
+}
+
+// validateForwardHost validates a bind or target host in an SSH port-forward spec,
+// preventing Unix domain socket paths ('/') and malformed colon/bracket injection.
+func validateForwardHost(val string, allowWildcard bool) error {
+	if err := validateHostToken(val); err != nil {
+		return err
+	}
+	if allowWildcard && val == "*" {
+		return nil
+	}
+	if strings.ContainsAny(val, "/\\") {
+		return fmt.Errorf("%w: forward host %q must not contain path separators", model.ErrInvalidInput, val)
+	}
+	unwrapped := val
+	if strings.HasPrefix(val, "[") || strings.HasSuffix(val, "]") {
+		if !strings.HasPrefix(val, "[") || !strings.HasSuffix(val, "]") || len(val) < 3 {
+			return fmt.Errorf("%w: malformed bracketed host %q", model.ErrInvalidInput, val)
+		}
+		unwrapped = val[1 : len(val)-1]
+	}
+	if strings.ContainsAny(unwrapped, "[]") {
+		return fmt.Errorf("%w: malformed brackets in host %q", model.ErrInvalidInput, val)
+	}
+	if strings.Contains(unwrapped, ":") {
+		// Colons are only valid for IPv6 literals (with optional zone ID).
+		ipPart := unwrapped
+		if pct := strings.IndexByte(ipPart, '%'); pct >= 0 {
+			ipPart = ipPart[:pct]
+		}
+		if ip := net.ParseIP(ipPart); ip == nil {
+			return fmt.Errorf("%w: invalid IPv6 host %q", model.ErrInvalidInput, val)
+		}
 	}
 	return nil
 }

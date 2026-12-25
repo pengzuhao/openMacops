@@ -488,6 +488,10 @@ func (p *Provider) inspectBrewFast(ctx context.Context, brewPath string) ([]mode
 			if label == "" {
 				label = strings.TrimSuffix(filepath.Base(rec.daemonFile), ".plist")
 			}
+			if model.ValidateArgToken(label) != nil || strings.ContainsAny(label, "/\\ \t") {
+				svc.Status = "stopped"
+				break
+			}
 			printRes, printErr := p.runner.Run(ctx, execx.Command{
 				Name: "launchctl",
 				Args: []string{"print", "system/" + label},

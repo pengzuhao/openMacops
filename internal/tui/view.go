@@ -836,6 +836,24 @@ func (m *Model) renderContainers(width, bodyHeight int) string {
 	return strings.Join(lines, "\n")
 }
 
+const helpEntryCount = 19
+
+func (m *Model) maxHelpScroll() int {
+	h := m.height
+	if h < 12 {
+		h = 12
+	}
+	maxVisible := h - 4
+	if maxVisible < 3 {
+		maxVisible = 3
+	}
+	maxScroll := helpEntryCount - maxVisible
+	if maxScroll < 0 {
+		return 0
+	}
+	return maxScroll
+}
+
 func (m *Model) renderHelpOverlay(width, height int) string {
 	boxW := width - 4
 	if boxW > 84 {
@@ -899,7 +917,6 @@ func (m *Model) renderHelpOverlay(width, height int) string {
 		maxScroll = 0
 	}
 	scroll := clampInt(m.helpScroll, 0, maxScroll)
-	m.helpScroll = scroll
 	end := scroll + maxVisible
 	if end > len(rows) {
 		end = len(rows)
@@ -977,7 +994,6 @@ func (m *Model) renderLogsOverlay(width, height int) string {
 			maxScroll = 0
 		}
 		scroll := clampInt(m.logsScroll, 0, maxScroll)
-		m.logsScroll = scroll
 		end := scroll + vpHeight
 		if end > len(m.logsLines) {
 			end = len(m.logsLines)

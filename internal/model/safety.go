@@ -94,6 +94,11 @@ func ValidatePort(port int) error {
 
 // ValidateArgToken rejects empty values, leading dashes (CLI option injection), and control characters.
 func ValidateArgToken(val string) error {
+	for _, r := range val {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%w: value contains invalid control characters", ErrInvalidInput)
+		}
+	}
 	trimmed := strings.TrimSpace(val)
 	if trimmed == "" {
 		return fmt.Errorf("%w: value must not be empty", ErrInvalidInput)
@@ -101,15 +106,11 @@ func ValidateArgToken(val string) error {
 	if strings.HasPrefix(trimmed, "-") {
 		return fmt.Errorf("%w: value %q must not start with '-'", ErrInvalidInput, trimmed)
 	}
-	for _, r := range trimmed {
-		if r < 0x20 || r == 0x7f {
-			return fmt.Errorf("%w: value contains invalid control characters", ErrInvalidInput)
-		}
-	}
 	return nil
 }
 
-// SanitizeProxyURL redacts any embedded username/password credentials in a proxy URL.
+// SanitizeProxyURL redacts any embedded username/password credentials, secret query parameters,
+// and sensitive fragments in a proxy or PAC URL.
 func SanitizeProxyURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -117,11 +118,33 @@ func SanitizeProxyURL(raw string) string {
 	}
 
 	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" && u.Host != "" {
-		if u.User != nil {
+		hadUser := u.User != nil
+		if hadUser {
 			u.User = nil
-			return u.Scheme + "://***@" + strings.TrimPrefix(u.String(), u.Scheme+"://")
 		}
-		return u.String()
+		if q := u.Query(); len(q) > 0 {
+			qChanged := false
+			for k, vals := range q {
+				if isSensitiveKeyName(k) {
+					for i := range vals {
+						vals[i] = "***"
+					}
+					q[k] = vals
+					qChanged = true
+				}
+			}
+			if qChanged {
+				u.RawQuery = q.Encode()
+			}
+		}
+		if u.Fragment != "" && hasSensitiveKeyValue(u.Fragment) {
+			u.Fragment = "***"
+		}
+		rendered := u.String()
+		if hadUser {
+			return u.Scheme + "://***@" + strings.TrimPrefix(rendered, u.Scheme+"://")
+		}
+		return rendered
 	}
 
 	// Fallback for schemeless or unparseable URLs (e.g. "user:p@ss@proxy:8080/path").
@@ -143,14 +166,35 @@ func SanitizeProxyURL(raw string) string {
 	return trimmed
 }
 
-// SanitizeEnvValue redacts credentials from proxy URLs or secret-like environment variables.
-func SanitizeEnvValue(key, val string) string {
+func isSensitiveKeyName(key string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(key))
-	if strings.Contains(upper, "SECRET") ||
+	return strings.Contains(upper, "SECRET") ||
 		strings.Contains(upper, "TOKEN") ||
 		strings.Contains(upper, "PASSWORD") ||
 		strings.Contains(upper, "PASSWD") ||
-		strings.HasSuffix(upper, "_KEY") {
+		strings.Contains(upper, "CREDENTIAL") ||
+		strings.Contains(upper, "COOKIE") ||
+		strings.Contains(upper, "AUTH") ||
+		strings.Contains(upper, "BEARER") ||
+		upper == "KEY" ||
+		upper == "SIG" ||
+		strings.HasSuffix(upper, "_KEY") ||
+		strings.HasPrefix(upper, "KEY_")
+}
+
+func hasSensitiveKeyValue(s string) bool {
+	for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == '&' || r == ';' }) {
+		if k, _, ok := strings.Cut(part, "="); ok && isSensitiveKeyName(k) {
+			return true
+		}
+	}
+	return false
+}
+
+// SanitizeEnvValue redacts credentials from proxy URLs or secret-like environment variables.
+func SanitizeEnvValue(key, val string) string {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if isSensitiveKeyName(upper) {
 		if strings.TrimSpace(val) == "" {
 			return ""
 		}

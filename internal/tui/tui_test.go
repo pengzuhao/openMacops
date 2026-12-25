@@ -1090,3 +1090,48 @@ func TestTUIQuickActionsOpenCopyAndInlineNetCheck(t *testing.T) {
 	}
 }
 
+func TestRegression_HelpScrollClampedUnnamedContainerFallbackAndCJKTruncate(t *testing.T) {
+	sp, st, sn, sd := sampleProviders()
+	sd.snap.Containers = append([]model.Container{{ID: "deadbeef123456", Name: "", Image: "alpine", State: "running"}}, sd.snap.Containers...)
+	m := NewModel(context.Background(), Options{
+		Providers: model.Providers{Ports: sp, Tunnels: st, Net: sn, Docker: sd},
+	})
+	defer m.Cancel()
+	loadAllSnapshots(t, m)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 14})
+
+	// Negative/abuse: holding 'j' 100 times in help overlay must clamp helpScroll in Update (not mutate in View).
+	m.Update(keyRunes("?"))
+	for i := 0; i < 100; i++ {
+		m.Update(keyRunes("j"))
+	}
+	wantMax := m.maxHelpScroll()
+	if m.helpScroll != wantMax {
+		t.Fatalf("helpScroll = %d, want clamped max %d", m.helpScroll, wantMax)
+	}
+	_ = m.View()
+	if m.helpScroll != wantMax {
+		t.Fatalf("View() unexpectedly mutated helpScroll to %d", m.helpScroll)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Positive: unnamed container falls back to container ID for logs and actions.
+	m.Update(keyRunes("5"))
+	_, cmd := m.Update(keyRunes("l"))
+	if cmd == nil || m.logsTarget != "deadbeef123456" {
+		t.Fatalf("expected logsTarget fallback to container ID, got %q (cmd=%v)", m.logsTarget, cmd != nil)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m.Update(keyRunes("x"))
+	if m.confirm == nil || m.confirm.name != "deadbeef123456" {
+		t.Fatalf("expected confirm target fallback to container ID, got %+v", m.confirm)
+	}
+
+	// Positive/Negative: truncateCell respects CJK double-width display columns.
+	cell := truncateCell("测试项目名称很长", 6)
+	if w := lipgloss.Width(cell); w != 6 {
+		t.Fatalf("truncateCell CJK width = %d, want 6 (%q)", w, cell)
+	}
+}
+
+

@@ -134,22 +134,24 @@ func horizontalRule(width int) string {
 	return styleRule.Render(strings.Repeat("─", width))
 }
 
-// truncateCell trims s to at most maxRunes display columns (ellipsis-capped) and pads with spaces.
+// truncateCell trims s to at most width display columns (ellipsis-capped) and pads with spaces.
 func truncateCell(s string, width int) string {
 	if width <= 0 {
 		return ""
 	}
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\t", " ")
-	runes := []rune(s)
-	if len(runes) > width {
-		if width <= 1 {
-			return string(runes[:width])
+	w := lipgloss.Width(s)
+	if w > width {
+		trimmed := truncatePlain(s, width)
+		tw := lipgloss.Width(trimmed)
+		if tw < width {
+			return trimmed + strings.Repeat(" ", width-tw)
 		}
-		return string(runes[:width-1]) + "…"
+		return trimmed
 	}
-	if len(runes) < width {
-		return s + strings.Repeat(" ", width-len(runes))
+	if w < width {
+		return s + strings.Repeat(" ", width-w)
 	}
 	return s
 }

@@ -116,7 +116,8 @@ func parseSSHClientTunnel(proc psProcess) (model.ActiveTunnel, bool) {
 			if destination == "" {
 				destination = arg
 			}
-			continue
+			// Everything after the destination in OpenSSH CLI is the remote command, not SSH flags.
+			break
 		}
 		if arg == "--" {
 			endOfOpts = true
@@ -126,7 +127,8 @@ func parseSSHClientTunnel(proc psProcess) (model.ActiveTunnel, bool) {
 			if destination == "" {
 				destination = arg
 			}
-			continue
+			// Once the destination host is seen, subsequent tokens belong to the remote command.
+			break
 		}
 
 		// Parse single-dash short options, supporting attached values (-L8080:127.0.0.1:80),

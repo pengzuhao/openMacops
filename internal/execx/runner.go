@@ -343,6 +343,22 @@ func (r *OSRunner) Stream(ctx context.Context, cmd Command, onLine func(line str
 	// Close parent write-end immediately so EOF propagates as soon as child group exits.
 	_ = pw.Close()
 
+	// Guarantee the read loop cannot deadlock if runCtx cancels while a detached grandchild keeps pw open.
+	readDone := make(chan struct{})
+	go func() {
+		select {
+		case <-runCtx.Done():
+			timer := time.NewTimer(defaultWaitDelay)
+			defer timer.Stop()
+			select {
+			case <-readDone:
+			case <-timer.C:
+				_ = pr.SetReadDeadline(time.Now())
+			}
+		case <-readDone:
+		}
+	}()
+
 	// Keep a tiny rolling tail for error diagnostics if the command exits non-zero.
 	const tailRingSize = 4
 	var tailRing []string
@@ -363,6 +379,7 @@ func (r *OSRunner) Stream(ctx context.Context, cmd Command, onLine func(line str
 			break
 		}
 	}
+	close(readDone)
 	_ = pr.Close()
 
 	waitErr := ec.Wait()

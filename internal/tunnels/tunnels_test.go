@@ -601,3 +601,70 @@ func TestList_MissingConfigReturnsNonNullJSONSlices(t *testing.T) {
 		t.Fatalf("expected non-null empty JSON arrays, got: %s", s)
 	}
 }
+
+func TestRegression_SSHIncludeFIFOSkippedAndRegularParsed(t *testing.T) {
+	sshDir := t.TempDir()
+	confDir := filepath.Join(sshDir, "conf.d")
+	if err := os.MkdirAll(confDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(confDir, "hang.conf")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+	goodCfg := "Host good-box\n  HostName 10.9.0.1\n  LocalForward 8081 127.0.0.1:80\n"
+	if err := os.WriteFile(filepath.Join(confDir, "good.conf"), []byte(goodCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sshDir, "config"), []byte("Include conf.d/*\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	configs, warnings, err := parseSSHConfigFile(filepath.Join(sshDir, "config"), sshDir, sshDir)
+	if err != nil {
+		t.Fatalf("parseSSHConfigFile failed: %v", err)
+	}
+	if len(configs) != 1 || configs[0].Alias != "good-box" {
+		t.Fatalf("expected good-box parsed alongside skipped FIFO, got %+v", configs)
+	}
+	if !slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "non-regular") }) {
+		t.Fatalf("expected non-regular file warning, got %v", warnings)
+	}
+}
+
+func TestRegression_RemoteCommandFlagsIgnoredAndForwardHostValidated(t *testing.T) {
+	// Negative: ssh remote command containing `-L` after host MUST NOT be classified as active tunnel.
+	// Positive: ssh with `-L` before host MUST be classified as active tunnel.
+	psOut := strings.Join([]string{
+		"  601 alice 01:00 /usr/bin/ssh bastion echo -L 9999:127.0.0.1:99",
+		"  602 alice 01:00 /usr/bin/ssh -N -L 8082:127.0.0.1:80 bastion echo ok",
+	}, "\n")
+	active := parseActiveTunnels(psOut)
+	if len(active) != 1 || active[0].PID != 602 || active[0].HostAlias != "bastion" {
+		t.Fatalf("expected only PID 602 detected as tunnel, got %+v", active)
+	}
+
+	// Negative: reject Unix socket path '/' and malformed colon/bracket in forward host.
+	for _, bad := range []model.ForwardSpec{
+		{Type: model.ForwardLocal, BindPort: 8080, TargetHost: "/var/run/docker.sock", TargetPort: 80},
+		{Type: model.ForwardLocal, BindAddr: "/tmp/sock", BindPort: 8080, TargetHost: "127.0.0.1", TargetPort: 80},
+		{Type: model.ForwardLocal, BindPort: 8080, TargetHost: "db:5432:extra", TargetPort: 80},
+		{Type: model.ForwardLocal, BindPort: 8080, TargetHost: "[::1", TargetPort: 80},
+	} {
+		if _, _, err := formatForwardFlag(bad); !errors.Is(err, model.ErrInvalidInput) {
+			t.Fatalf("formatForwardFlag(%+v): expected ErrInvalidInput, got %v", bad, err)
+		}
+	}
+
+	// Positive: valid wildcard bind and IPv6 target accepted.
+	flag, val, err := formatForwardFlag(model.ForwardSpec{
+		Type:       model.ForwardLocal,
+		BindAddr:   "*",
+		BindPort:   8080,
+		TargetHost: "::1",
+		TargetPort: 443,
+	})
+	if err != nil || flag != "-L" || val != "*:8080:[::1]:443" {
+		t.Fatalf("unexpected valid forward format: flag=%q val=%q err=%v", flag, val, err)
+	}
+}

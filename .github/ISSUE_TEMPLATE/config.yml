@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation & Usage Guide
+    url: https://github.com/penghao/macops#readme
+    about: Read installation instructions, TUI keybindings, CLI flags, and JSON examples.
+  - name: Architecture & Engineering Specification
+    url: https://github.com/penghao/macops/blob/main/docs/SPEC.md
+    about: Review domain contracts, safety boundaries, and package invariants.
+  - name: Security Vulnerability Reporting
+    url: https://github.com/penghao/macops/blob/main/SECURITY.md
+    about: Privately report security vulnerabilities via GitHub Security Advisories.

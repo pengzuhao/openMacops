@@ -1,0 +1,81 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in macops CLI or TUI
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **macops**! Please scrub any sensitive hostnames, internal IPs, or credentials before submitting.
+        For security vulnerabilities, please follow [SECURITY.md](../../SECURITY.md) instead of opening a public issue.
+
+  - type: dropdown
+    id: domain
+    attributes:
+      label: Affected Area
+      description: Which domain or interface did this occur in?
+      options:
+        - Ports (internal/ports)
+        - Tunnels (internal/tunnels)
+        - Network (internal/netinfo)
+        - Containers & Homebrew Services (internal/docker)
+        - Interactive TUI (internal/tui)
+        - CLI / JSON Output (internal/cli)
+        - Installation / Homebrew / Build
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly, including what you expected vs. what actually happened.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Exact command(s) or TUI keystrokes used (e.g., `macops ports --json`, `macops tunnels start <alias> --dry-run`).
+      placeholder: |
+        1. Run `macops ...`
+        2. Press `...`
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Command Output / Error Message
+      description: Paste relevant `--json` output, stderr messages, or exit code (redacting any private host details).
+      render: text
+
+  - type: input
+    id: version
+    attributes:
+      label: macops Version
+      description: Output of `macops --version`
+      placeholder: "e.g. macops v0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: macOS & Runtime Environment
+      description: macOS version, CPU architecture, terminal emulator, and optional Docker/OrbStack/Colima/Homebrew versions
+      placeholder: "e.g. macOS 15.x (arm64), Ghostty, OrbStack 1.x, Go 1.24"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-Submission Checklist
+      options:
+        - label: I have redacted any private hostnames, secrets, or credentials from logs.
+          required: true
+        - label: I searched existing issues to confirm this is not a duplicate.
+          required: true
